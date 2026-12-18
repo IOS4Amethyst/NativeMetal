@@ -3436,6 +3436,9 @@ static inline IOSurfaceRef nm_v2_root_owner_surface(NMV2IoSurfaceRoot *r) {
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
+    // Route chip-less PM4 entry points (bindless descriptor packers, take/free helpers) to the
+    // generation of this GPU: A740/A750 keep the A7XX encoders, A810 uses the A8XX ones.
+    if (_devInfo.chip_id) (void)nm_pm4_select_chip(_devInfo.chip_id);
     if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
     }
@@ -36004,6 +36007,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO810_CHIP_ID) return @"Adreno810";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
@@ -43838,6 +43842,7 @@ extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t c
     if (!state) return 0u;
     const uint32_t prev = state->_devInfo.chip_id;
     state->_devInfo.chip_id = chipId;
+    if (chipId) (void)nm_pm4_select_chip(chipId);
     return prev;
 }
 

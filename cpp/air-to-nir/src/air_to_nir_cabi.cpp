@@ -265,7 +265,8 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 &&
+        chip_id != NM_AIR_CHIP_ADRENO_810) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -276,7 +277,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    // Adreno 810 needs a Mesa whose freedreno_devices.py lists "Adreno (TM) 810" (A8XX, a8xx_gen1,
+    // has_fs_tex_prefetch=False); without it fd_dev_info_raw() returns NULL and we report
+    // UNSUPPORTED_CHIP instead of compiling with the wrong device properties.
+    const unsigned want_gen = (chip_id == NM_AIR_CHIP_ADRENO_810) ? 8u : 7u;
+    if (!info || fd_dev_gen(&ctx->dev_id) != want_gen) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -287,7 +292,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 || chip_id == NM_AIR_CHIP_ADRENO_810) {
+        // Adreno 810 (a8xx_gen1 builds on a7xx_gen3) follows the A750 policy here. UNCONFIRMED on
+        // A810 hardware; NM_AIR_DISABLE_EARLY_PREAMBLE=1 is the first thing to try if it misbehaves.
         // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
@@ -311,7 +318,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
     if (!preamble_consts_disabled() &&
-        (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+        (chip_id == NM_AIR_CHIP_ADRENO_750 || chip_id == NM_AIR_CHIP_ADRENO_810 ||
          (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }

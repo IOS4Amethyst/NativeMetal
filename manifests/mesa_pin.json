@@ -34,6 +34,20 @@
       "sha256": "a2195a443d392c2f1967cfce5c5b9c3b57dc644b2855e8476a4f3c1c9fa0619c",
       "reproduced_bit_exact": true
     },
+    "a8xx_descriptors.xml.h": {
+      "xml_source": "adreno/a8xx_descriptors.xml",
+      "mode": "c-defines",
+      "bytes": 18467,
+      "sha256": "e05738a73c6aad47f2700f8f47c1cd7e780791544a8f5fab0fd3b0ba3f058b40",
+      "reproduced_bit_exact": true
+    },
+    "a8xx_enums.xml.h": {
+      "xml_source": "adreno/a8xx_enums.xml",
+      "mode": "c-defines",
+      "bytes": 9840,
+      "sha256": "0bc2c0a34d3ead643265d8b95497a0f290792500c1b524b38bce7367de446513",
+      "reproduced_bit_exact": true
+    },
     "a7xx_enums.xml.h": {
       "xml_source": "adreno/a7xx_enums.xml",
       "mode": "c-defines",

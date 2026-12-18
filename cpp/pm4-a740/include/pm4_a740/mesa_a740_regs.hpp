@@ -3,6 +3,8 @@
 // (commit 85fda3b36405bcaea8bffc64aa4f2651dc90770d, verified by tools/verify_mesa_pin.py).
 #pragma once
 
+#include "pm4_a740/pm4_chip.hpp"
+
 #include <bit>
 #include <cassert>
 #include <cstdint>
