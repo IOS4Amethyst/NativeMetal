@@ -1169,6 +1169,13 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
             reason: "gmem_disabled_by_batch_flag",
         };
     }
+    // Adreno 810 (Gen8): the PM4 emitter has no A8XX GMEM/binning path yet, so every pass on
+    // that chip is planned as sysmem up front instead of relying on the emitter's fallback.
+    if chip_id == native_metal_schema::ADRENO810_CHIP_ID {
+        return RenderModeDecision::Sysmem {
+            reason: "a810_sysmem_only",
+        };
+    }
     if has_self_feedback {
         return RenderModeDecision::Sysmem {
             reason: "real_self_feedback_loop",

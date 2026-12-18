@@ -3,10 +3,37 @@ use core::mem::{align_of, offset_of, size_of};
 
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+/// Adreno 810 (Gen8, Xiaomi amethyst). Matches NM_ADRENO810_CHIP_ID.
+pub const ADRENO810_CHIP_ID: u32 = 0x4401_0000;
+/// A810 GMEM size from the NativeAdreno A810 profile (576 KiB).
+pub const ADRENO810_GMEM_BYTES: u32 = 0x9_0000;
 
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
+    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO810_CHIP_ID
+}
+
+/// Adreno generation for a supported chip id (7 for A740/A750, 8 for A810),
+/// or 0 when the chip is not supported.
+#[inline]
+pub const fn adreno_chip_generation(chip_id: u32) -> u32 {
+    if chip_id == ADRENO810_CHIP_ID {
+        8
+    } else if chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID {
+        7
+    } else {
+        0
+    }
+}
+
+/// GMEM bytes for a supported chip id (A740/A750 share the 3 MiB profile).
+#[inline]
+pub const fn adreno_gmem_bytes(chip_id: u32) -> u32 {
+    if chip_id == ADRENO810_CHIP_ID {
+        ADRENO810_GMEM_BYTES
+    } else {
+        ADRENO740_GMEM_BYTES
+    }
 }
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;

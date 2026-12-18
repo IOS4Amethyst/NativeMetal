@@ -9,6 +9,7 @@
 #include "native_metal/command_batch.h"
 #include "native_metal/fence_contract.h"
 #include "native_metal/resource_contract.h"
+#include "pm4_a740/pm4_chip_select.h"
 
 #ifdef __cplusplus
 extern "C" {

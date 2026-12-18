@@ -28,13 +28,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-PM4_SOURCES = (
-    "src/ib_writer.cpp",
-    "src/emitter.cpp",
-    "src/sysmem_3d.cpp",
-    "src/gmem_a740.cpp",
-    "src/ubwc_a740.cpp",
-    "src/descriptors_a740.cpp",
+# Gen7 (A740/A750) + Gen8 (A810) PM4 builds and the chip dispatcher, from cpp/pm4-a740/sources.txt.
+PM4_SOURCES = tuple(
+    line.strip()
+    for line in (Path(__file__).resolve().parents[1] / "cpp/pm4-a740/sources.txt").read_text().splitlines()
+    if line.strip() and not line.startswith("#")
 )
 
 AIR_SOURCES = (

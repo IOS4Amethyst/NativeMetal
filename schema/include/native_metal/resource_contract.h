@@ -28,6 +28,13 @@ extern "C" {
 #define NM_ADRENO740_LINEAR_ALIGN_RGBA16F UINT32_C(512)
 #define NM_ADRENO740_PAGE_BYTES           UINT32_C(4096)
 
+/* Adreno 810 (Gen8, Xiaomi amethyst / SM7550). Chip id and GMEM size follow
+ * IOS4Amethyst NativeAdreno's A810 profile and Mesa's freedreno_devices.py
+ * (chip_id 0xffff44010000, a8xx_gen1, one CCU, one slice). The VA layout,
+ * UBWC and page constants above are shared with A7xx unless noted. */
+#define NM_ADRENO810_CHIP_ID              UINT32_C(0x44010000)
+#define NM_ADRENO810_GMEM_BYTES           UINT32_C(0x90000)
+
 #define NM_GOP_SCANOUT_WIDTH              UINT32_C(3048)
 #define NM_GOP_SCANOUT_HEIGHT             UINT32_C(2032)
 #define NM_GOP_SCANOUT_REFRESH_HZ         UINT32_C(120)

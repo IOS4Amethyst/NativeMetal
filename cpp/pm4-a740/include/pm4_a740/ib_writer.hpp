@@ -14,6 +14,7 @@
 #include "native_metal/command_batch.h"
 #include "native_metal/fence_contract.h"
 #include "native_metal/resource_contract.h"
+#include "pm4_a740/pm4_chip.hpp"
 #include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
@@ -38,7 +39,7 @@ struct IbLimits {
     uint32_t max_relocs_per_ib = 1024;
     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     bool emit_ib1_preamble = true;
-    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
+    uint32_t chip_id = NM_PM4_DEFAULT_CHIP_ID;
     bool enable_gmem_ib2 = false;
     bool skip_reloc_tables = false;
     uint64_t lrz_scratch_va = 0ULL;
@@ -334,6 +335,11 @@ public:
         return NM_EMIT_OK;
     }
     inline NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
+#if NM_PM4_IS_GEN8
+        // Mesa's builders return an empty pair for registers that do not exist
+        // on A8XX (and NM_GEN7_ONLY_REG produces one); skip it like crb does.
+        if (reg.reg == 0) return NM_EMIT_OK;
+#endif
         if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -345,6 +351,9 @@ public:
         return NM_EMIT_OK;
     }
     inline NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
+#if NM_PM4_IS_GEN8
+        if (reg_lo.reg == 0) return NM_EMIT_OK;
+#endif
         if (__builtin_expect(reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -594,7 +603,12 @@ public:
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
     NmEmitStatus ensure_a740_3d_static_init();
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
+#if NM_PM4_IS_GEN8
+    // RB_CCU_CNTL is a KMD-owned, CP_PROTECTed register on Gen8.
+    [[nodiscard]] bool ccu_cntl_emitted() const { return true; }
+#else
     [[nodiscard]] bool ccu_cntl_emitted() const { return ccu_cntl_emitted_; }
+#endif
     void mark_ccu_cntl_emitted() { ccu_cntl_emitted_ = true; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -627,6 +641,7 @@ private:
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 420;
+    static constexpr uint32_t kIb1PreambleDwordsA810 = 420;
     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
     }
@@ -636,7 +651,11 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
+#if NM_PM4_IS_GEN8
+        return kIb1PreambleDwordsA810;
+#else
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
+#endif
     }
     NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
                                     uint32_t new_relocs, uint32_t segment_kind_flag,
