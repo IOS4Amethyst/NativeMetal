@@ -9,7 +9,7 @@
 #include "native_metal/command_batch.h"
 #include "native_metal/fence_contract.h"
 #include "native_metal/resource_contract.h"
-#include "pm4_a740/pm4_chip_select.h"
+#include "pm4_chip_select.h" /* same directory: the ObjC plugin includes this header by relative path without -I cpp/pm4-a740/include */
 
 #ifdef __cplusplus
 extern "C" {
