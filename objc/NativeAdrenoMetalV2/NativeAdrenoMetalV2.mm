@@ -1684,9 +1684,18 @@ static BOOL nm_check_publish_marker(void) {
         return YES;
     }
     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
-    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
-        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    // macOS: .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+    // iOS (flat bundle): /System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal
+    // The marker sits beside the nearest enclosing .bundle in both layouts. Stripping a fixed three
+    // components looked in /System on iOS, so the device was never created there.
+    NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
+    while (bundleDir.length > 1 && ![bundleDir.pathExtension isEqualToString:@"bundle"]) {
+        bundleDir = [bundleDir stringByDeletingLastPathComponent];
+    }
+    if (![bundleDir.pathExtension isEqualToString:@"bundle"]) {
+        bundleDir = [[[exePath stringByDeletingLastPathComponent]
+            stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    }
     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
     NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
     if (access(marker.fileSystemRepresentation, F_OK) == 0) {
