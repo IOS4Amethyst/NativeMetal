@@ -4128,6 +4128,8 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         .zfunc = map_compare_func(pl.depth_compare_func),
         .z_clamp_enable = true,
         .z_read_enable = ztest,
+        // A8XX: clamp shader depth output to [0, 1] like Turnip (tu6_emit_depth_stencil, CHIP >= A8XX).
+        .o_depth_01_clamp_en = NM_PM4_IS_GEN8,
     );
     const auto gras_dc = GRAS_SU_DEPTH_CNTL(NM_PM4_CHIP, .z_test_enable = ztest);
     // Decode front/back stencil compare func & fail/zpass/zfail ops (#199.4):
