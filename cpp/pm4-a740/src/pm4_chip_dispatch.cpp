@@ -92,6 +92,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_g7(const NmA740TextureDescParams *p
 NmEmitStatus nm_a740_pack_texture_descriptor_g8(const NmA740TextureDescParams *params, uint32_t out_dwords[16]);
 NmEmitStatus nm_a740_pack_texture_descriptor_ex_g7(const NmA740TextureDescParams *params, const uint8_t swizzle_rgba[4], float min_lod_clamp, uint32_t out_dwords[16]);
 NmEmitStatus nm_a740_pack_texture_descriptor_ex_g8(const NmA740TextureDescParams *params, const uint8_t swizzle_rgba[4], float min_lod_clamp, uint32_t out_dwords[16]);
+NmEmitStatus nm_a740_pack_null_texture_descriptor_g7(uint32_t out_dwords[16]);
+NmEmitStatus nm_a740_pack_null_texture_descriptor_g8(uint32_t out_dwords[16]);
 NmEmitStatus nm_a740_pack_sampler_descriptor_g7(const NmA740SamplerDescParams *params, uint32_t out_dwords[16]);
 NmEmitStatus nm_a740_pack_sampler_descriptor_g8(const NmA740SamplerDescParams *params, uint32_t out_dwords[16]);
 int nm_a740_gmem_blit_can_resolve_g7(uint16_t pixel_format);
@@ -226,6 +228,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *para
 }
 NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *params, const uint8_t swizzle_rgba[4], float min_lod_clamp, uint32_t out_dwords[16]) {
     return (selected_gen() == 8) ? nm_a740_pack_texture_descriptor_ex_g8(params, swizzle_rgba, min_lod_clamp, out_dwords) : nm_a740_pack_texture_descriptor_ex_g7(params, swizzle_rgba, min_lod_clamp, out_dwords);
+}
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+    return (selected_gen() == 8) ? nm_a740_pack_null_texture_descriptor_g8(out_dwords) : nm_a740_pack_null_texture_descriptor_g7(out_dwords);
 }
 NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params, uint32_t out_dwords[16]) {
     return (selected_gen() == 8) ? nm_a740_pack_sampler_descriptor_g8(params, out_dwords) : nm_a740_pack_sampler_descriptor_g7(params, out_dwords);

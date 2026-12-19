@@ -1612,6 +1612,28 @@ NM_DESC_A6_LINKAGE NmEmitStatus NM_DESC_A6(nm_a740_pack_texture_descriptor_ex)(c
     return NM_EMIT_OK;
 }
 
+NM_DESC_A6_LINKAGE NmEmitStatus NM_DESC_A6(nm_a740_pack_null_texture_descriptor)(uint32_t out_dwords[16]) {
+    if (!out_dwords) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+    // Match Mesa Turnip tu_null_descriptor for A6xx/A7xx: legal FMT6_8_8_8_8_UNORM +
+    // TILE6_LINEAR + A6XX_TEX_BUFFER with WIDTH=0/HEIGHT=0/BASE=0 and all-ZERO swizzle
+    // so sam/isam/resinfo on nil/unbound Tier-2 texture slots returns (0,0,0,0) with
+    // zero memory accesses and never feeds FMT6_NONE (0) into TPL1.
+    out_dwords[0] =
+        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+        A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
+        A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
+    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
+    return NM_EMIT_OK;
+}
+
 NM_DESC_A6_LINKAGE NmEmitStatus NM_DESC_A6(nm_a740_pack_sampler_descriptor)(const NmA740SamplerDescParams *params,
                                              uint32_t out_dwords[16]) {
     if (!params || !out_dwords) {
@@ -1709,6 +1731,28 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
         a6_sampler_to_a8xx(a6, out_dwords);
     }
     return st;
+}
+
+// Null Tier-2 texture: the A6XX null descriptor (FMT6_8_8_8_8_UNORM, LINEAR, buffer type, zero size,
+// all-ZERO swizzle) in the A8XX layout. a6_tex_desc_to_a8xx rejects a zero buffer address, so the
+// fields are placed directly: BASE 0, WIDTH/HEIGHT 0, format + swizzle in word 3.
+// UNCONFIRMED on A810 hardware (Turnip has no separate A8XX null descriptor at the Mesa pin).
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+    if (!out_dwords) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t a6[16];
+    const NmEmitStatus st = NM_DESC_A6(nm_a740_pack_null_texture_descriptor)(a6);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    uint32_t w[16] = {};
+    w[1] = a8_put(A6XX_TEX_BUFFER, A8XX_TEX_MEMOBJ_1_TYPE__MASK, A8XX_TEX_MEMOBJ_1_TYPE__SHIFT);
+    w[2] = a8_put(MSAA_ONE, A8XX_TEX_MEMOBJ_2_SAMPLES__MASK, A8XX_TEX_MEMOBJ_2_SAMPLES__SHIFT);
+    w[3] = a8_fmt_word(a6[0]);
+    w[4] = a8_put(TILE6_LINEAR, A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK, A8XX_TEX_MEMOBJ_4_TILE_MODE__SHIFT);
+    std::memcpy(out_dwords, w, sizeof(w));
+    return NM_EMIT_OK;
 }
 #endif // NM_PM4_IS_GEN8
 

@@ -213,6 +213,9 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     segment_open_ = false;
     hw_3d_init_emitted_ = false;
     ccu_cntl_emitted_ = false;
+    sysmem_mrt_dirty_mask_ = 0xFFu;
+    sysmem_fast_chain_ = false;
+    sysmem_fast_gras_sc_ = 0u;
     concurrent_bin_active_ = false;
     last_vpc_attr_gmem_ = -1;
     in_barrier_emit_ = false;
@@ -229,6 +232,8 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     pass_has_ds_ = true;
     pass_has_uav_writes_ = true;
     compute_state_.valid = false;
+    std::memset(gfx_bindless_va_, 0, sizeof(gfx_bindless_va_));
+    std::memset(gfx_bindless_tokens_, 0, sizeof(gfx_bindless_tokens_));
     seg_bo_index_.reset();
     break_sds_coalesce();
 }
@@ -298,6 +303,9 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     segment_open_ = true;
     hw_3d_init_emitted_ = false;
     ccu_cntl_emitted_ = false;
+    sysmem_mrt_dirty_mask_ = 0xFFu;
+    sysmem_fast_chain_ = false;
+    sysmem_fast_gras_sc_ = 0u;
     concurrent_bin_active_ = false;
     last_vpc_attr_gmem_ = -1;
     ccu_color_multi_mrt_or_layered_ = false;
@@ -372,6 +380,28 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                 st = emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
                 if (st != NM_EMIT_OK) return st;
             }
+        }
+        bool restored_gfx_bl = false;
+        for (uint32_t s = 0; s < 8u; ++s) {
+            if (gfx_bindless_va_[s] != 0ULL) {
+                if (gfx_bindless_tokens_[s].id != 0ULL) {
+                    st = add_bo_ref(gfx_bindless_tokens_[s]);
+                    if (st != NM_EMIT_OK) return st;
+                }
+                const auto bl_desc = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<NM_PM4_CHIP>(
+                    s, {
+                           .desc_size = BINDLESS_DESCRIPTOR_64B,
+                           .qword = gfx_bindless_va_[s],
+                       });
+                st = emit_reg64(bl_desc, 0);
+                if (st != NM_EMIT_OK) return st;
+                restored_gfx_bl = true;
+            }
+        }
+        if (restored_gfx_bl) {
+            batch_.segments.back().flags |= NM_IB_SEG_REQUIRES_STATE_RESTORE;
+            st = emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .gfx_bindless = 0xFFu));
+            if (st != NM_EMIT_OK) return st;
         }
     }
     return NM_EMIT_OK;
@@ -571,6 +601,8 @@ NmEmitStatus IbWriter::emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word
     const uint32_t seg_idx = batch_.segments.back().ib_index;
     const uint32_t ib1_patch_off = batch_.segments.back().word_count + 1u;
     const uint32_t payload[3] = {0u, 0u, ib2_word_count};
+    sysmem_mrt_dirty_mask_ = 0xFFu;
+    invalidate_sysmem_fast_chain();
     NmEmitStatus st = emit_pkt7(CP_INDIRECT_BUFFER, payload, 3);
     if (st != NM_EMIT_OK) {
         return st;
@@ -822,6 +854,13 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
     if (slot < 8u) {
         compute_state_.bindless_va[slot] = va;
         compute_state_.bindless_tokens[slot] = token;
+    }
+}
+
+void IbWriter::set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token) {
+    if (slot < 8u) {
+        gfx_bindless_va_[slot] = va;
+        gfx_bindless_tokens_[slot] = token;
     }
 }
 
@@ -1995,12 +2034,16 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
 NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     BarrierOriginScope origin(*this, NmBarrierOrigin::FbFetch);
     // SYSMEM RB-color -> TPL1 framebuffer-fetch barrier (Mesa tu_cmd_buffer.cc:374-418, 10283-10310):
-    // On Adreno 750 with FastSync enabled:
-    //   1. Clean Color CCU (+ optional blit/UCHE clean ONLY if those domains are dirty).
-    //   2. Invalidate UCHE/TPL1 (CACHE_INVALIDATE7) WITHOUT invalidating Color CCU — RB remains
-    //      coherent with its own 3 MiB Color CCU across repeated intra-pass FB-fetch draws!
-    //   3. Single CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE (coalesced per Mesa tu6_emit_flushes).
-    // On Adreno 740 or when FastSync is disabled, keep the conservative split double-WFI sequence.
+    // Unified A740+A750 slim 1-WFI path when FastSync is enabled:
+    //   1. Dirty-gated coalescing: skip entirely when no color/blit/UCHE/CP-mem writes are dirty,
+    //      UCHE is already invalidated, and the GPU is idle.
+    //   2. Clean Color CCU (+ conditional CCU_RESOLVE_CLEAN only on NM_DIRTY_BLIT_CACHE and
+    //      CACHE_CLEAN only when has_dirty_uche()).
+    //   3. Invalidate UCHE/TPL1 (CACHE_INVALIDATE7) WITHOUT CCU_INVALIDATE_COLOR so RB stays
+    //      coherent with its own 3 MiB Color CCU across repeated intra-pass FB-fetch draws.
+    //   4. Coalesce behind a single CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE, preserving the split
+    //      clean/invalidate boundary when NATIVE_METAL_SPLIT_ALL_BARRIERS=1 or (is_a750() && clean_uche).
+    // When FastSync is disabled, keep the conservative legacy split double-WFI sequence.
     struct ScopedBarrierEmit {
         bool &flag;
         explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
@@ -2017,30 +2060,59 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
         return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
     };
 
-    if (is_a750() && !fast_sync_disabled()) {
-        NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
-        if (st != NM_EMIT_OK) return st;
+    if (!fast_sync_disabled()) {
+        const bool clean_color = (dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u;
         const bool clean_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
+        const bool clean_uche = has_dirty_uche();
+        const bool need_cp_mem = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
+        const bool need_clean = clean_color || clean_blit || clean_uche;
+        const bool need_uche_inv = need_clean || need_cp_mem || !barrier_uche_invalidated_;
+        if (!need_clean && !need_uche_inv && barrier_wfi_done_) {
+            return NM_EMIT_OK;
+        }
+
+        static const bool sSplitAllBarriers = []() {
+            const char *e = getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool split_clean_inv =
+            need_clean && need_uche_inv && (sSplitAllBarriers || (is_a750() && clean_uche));
+
+        NmEmitStatus st = NM_EMIT_OK;
+        if (clean_color) {
+            st = emit_ev(CCU_CLEAN_COLOR);
+            if (st != NM_EMIT_OK) return st;
+        }
         if (clean_blit) {
             st = emit_ev(CCU_RESOLVE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         }
-        const bool clean_uche = has_dirty_uche();
         if (clean_uche) {
             st = emit_ev(CACHE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         }
-        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_ev(CACHE_INVALIDATE7);
-        if (st != NM_EMIT_OK) return st;
+        if (split_clean_inv) {
+            st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (need_uche_inv) {
+            st = emit_ev(CACHE_INVALIDATE7);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if ((need_clean || need_cp_mem) && !split_clean_inv) {
+            st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
 
-        dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
-        ccu_color_multi_mrt_or_layered_ = false;
+        if (clean_color) {
+            dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
+            ccu_color_multi_mrt_or_layered_ = false;
+            barrier_color_ccu_flushed_ = true;
+        }
         if (clean_blit) dirty_domains_ &= ~NM_DIRTY_BLIT_CACHE;
         if (clean_uche) {
             dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE | NM_DIRTY_CP_MEM_WRITE);
@@ -2048,12 +2120,13 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
         } else {
             dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
         }
-        barrier_color_ccu_flushed_ = true;
         if ((dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) == 0u) {
             barrier_ccu_flushed_ = true;
         }
-        barrier_uche_invalidated_ = true;
-        barrier_cche_invalidated_ = true;
+        if (need_uche_inv) {
+            barrier_uche_invalidated_ = true;
+            barrier_cche_invalidated_ = true;
+        }
         barrier_wfi_done_ = true;
         return NM_EMIT_OK;
     }

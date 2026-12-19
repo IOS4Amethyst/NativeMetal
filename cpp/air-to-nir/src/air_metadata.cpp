@@ -147,6 +147,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         ++i;
         if (key == "air.buffer") {
             arg.kind = AirArgKind::Buffer;
+        } else if (key == "air.constant") {
+            arg.kind = AirArgKind::Buffer;
+            arg.address_space = 2u;
+            arg.access |= 1u;
+            arg.is_by_val_constant = true;
         } else if (key == "air.indirect_buffer") {
             arg.kind = AirArgKind::ArgumentBuffer;
         } else if (key == "air.visible_function_table") {
@@ -183,6 +188,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::BaseVertex;
         } else if (key == "air.base_instance") {
             arg.kind = AirArgKind::BaseInstance;
+        } else if (key == "air.amplification_id") {
+            arg.kind = AirArgKind::AmplificationId;
+        } else if (key == "air.amplification_count") {
+            arg.kind = AirArgKind::AmplificationCount;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
         } else if (key == "air.vertex_input") {
@@ -358,6 +367,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         } else {
             arg.access |= 1u;
         }
+    }
+    if (arg.kind == AirArgKind::Buffer && arg.address_space == 2u &&
+        arg.is_by_val_constant && arg.buffer_size == 0u && arg.type_size > 0u) {
+        arg.buffer_size = arg.type_size;
     }
     if (arg.kind == AirArgKind::Texture) {
         parse_texture_type_name(arg.type_name, arg);
