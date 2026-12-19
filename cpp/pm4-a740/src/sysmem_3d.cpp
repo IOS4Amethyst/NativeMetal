@@ -1611,6 +1611,30 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl_sys);
     if (st != NM_EMIT_OK) return st;
+#if NM_PM4_IS_GEN8
+    {
+        // tu6_emit_bin_size<A8XX>: the A8XX keeps per-block copies of the bin size and per-target
+        // GMEM dimensions; sysmem rendering programs them all to 0x0 alongside GRAS_SC_BIN_CNTL.
+        std::pair<uint32_t, uint32_t> bin_bunch[14];
+        size_t n = 0;
+        const auto tpl_bin = TPL1_BIN_SIZE(NM_PM4_CHIP, .binw = 0u, .binh = 0u);
+        const auto tpla_bin = TPL1_A2D_BIN_SIZE(NM_PM4_CHIP, .binw = 0u, .binh = 0u);
+        const auto sp_bin = SP_BIN_SIZE(NM_PM4_CHIP, .binw = 0u, .binh = 0u);
+        bin_bunch[n++] = {tpl_bin.reg, static_cast<uint32_t>(tpl_bin.value)};
+        bin_bunch[n++] = {tpla_bin.reg, static_cast<uint32_t>(tpla_bin.value)};
+        bin_bunch[n++] = {sp_bin.reg, static_cast<uint32_t>(sp_bin.value)};
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const auto mrt_dim = RB_MRT_GMEM_DIMENSION_REG(NM_PM4_CHIP, i, .width = 0u, .height = 0u);
+            bin_bunch[n++] = {mrt_dim.reg, static_cast<uint32_t>(mrt_dim.value)};
+        }
+        const auto z_dim = RB_DEPTH_GMEM_DIMENSION(NM_PM4_CHIP, .width = 0u, .height = 0u);
+        const auto s_dim = RB_STENCIL_GMEM_DIMENSION(NM_PM4_CHIP, .width = 0u, .height = 0u);
+        bin_bunch[n++] = {z_dim.reg, static_cast<uint32_t>(z_dim.value)};
+        bin_bunch[n++] = {s_dim.reg, static_cast<uint32_t>(s_dim.value)};
+        st = writer.emit_context_reg_bunch(bin_bunch, n);
+        if (st != NM_EMIT_OK) return st;
+    }
+#endif
     st = writer.emit_reg32(res_cntl3_sys);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(vfd_rm_sys);
@@ -2869,6 +2893,20 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto vfd5 = A6XX_VFD_CNTL_5(.regid_gsheader = 0xFC, .regid_gsviewid = 0xFC);
     const auto vfd6 = A6XX_VFD_CNTL_6(.primid4psen = (primid_loc != 255u));
     const auto vfd_stereo = A6XX_VFD_STEREO_RENDERING_CNTL(.disablemultipos = true, .views = 1);
+#if NM_PM4_IS_GEN8
+    // A8XX-only draw registers that Turnip writes for every graphics pipeline and NativeMetal never
+    // did (left at reset 0 on the A810): PC_VS_INPUT_CNTL (tu6_emit_vs_input: PC's own count of VFD
+    // fetch instructions plus VS vertex/instance-id sideband values), GRAS_RAST_CNTL (tu6_emit_rast:
+    // GRAS polygon mode; 0 is not a valid a6xx_polygon_mode), GRAS_SU_STEREO_CNTL, RB_PS_CNTL
+    // (tu6_emit_xs FS) and RB_LB_PARAM_LIMIT (tu6_emit_fs_inputs, a7xx_base prim_alloc_threshold 0x7).
+    const uint32_t vs_sideband_cnt =
+        (valid_regid(pl.vfd_vertex_regid) ? 1u : 0u) + (valid_regid(pl.vfd_instance_regid) ? 1u : 0u);
+    const auto pc_vs_input = PC_VS_INPUT_CNTL(NM_PM4_CHIP, .instr_cnt = 0u, .sideband_cnt = vs_sideband_cnt);
+    const auto gras_rast = GRAS_RAST_CNTL(NM_PM4_CHIP, .mode = poly_mode);
+    const auto gras_stereo = GRAS_SU_STEREO_CNTL(NM_PM4_CHIP, .rendertargetindexincr = false, .viewportindexincr = false);
+    const auto rb_ps_cntl = RB_PS_CNTL(NM_PM4_CHIP, .pixlodenable = need_pixlod, .lodpixmask = need_full_quad);
+    const auto rb_lb_limit = RB_LB_PARAM_LIMIT(NM_PM4_CHIP, .primallocthreshold = 0x7u);
+#endif
 
     // ---- GRAS Raster + Interpolation + LRZ disable + Point Size + RB Blend ----
     const auto gras_su = GRAS_SU_CNTL(
@@ -2997,6 +3035,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         // 3. CRB #3: Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916).
         const std::pair<uint32_t, uint32_t> xs_ps_crb[] = {
             {ps_cntl0.reg, static_cast<uint32_t>(ps_cntl0.value)},
+#if NM_PM4_IS_GEN8
+            {rb_ps_cntl.reg, static_cast<uint32_t>(rb_ps_cntl.value)},
+#endif
             {ps_isz.reg, static_cast<uint32_t>(ps_isz.value)},
             {ps_pc.reg, static_cast<uint32_t>(ps_pc.value)},
             {ps_base.reg, static_cast<uint32_t>(ps_base.value & 0xFFFFFFFFu)},
@@ -3116,6 +3157,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             vpc_rast,
             vpc_ps_rast,
             pc_rast,
+#if NM_PM4_IS_GEN8
+            gras_rast,
+            gras_stereo,
+            pc_vs_input,
+#endif
             gras_su,
             gras_cl,
             rb_z_plane,
@@ -3128,6 +3174,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
+#if NM_PM4_IS_GEN8
+        // VFD_CNTL_0 is reset to fetch_cnt 0 with this pipeline; set_vertex_buffers rewrites both.
+        writer.set_vs_sideband_cnt(vs_sideband_cnt);
+#endif
         if (!emit_immutable) {
             // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in immutable PSO SDS).
             st = writer.emit_reg32(vfd0);
@@ -3148,6 +3198,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     };
     st = writer.emit_pkt4(prog0.reg, prog_ids, 4);
     if (st != NM_EMIT_OK) return st;
+#if NM_PM4_IS_GEN8
+    st = writer.emit_reg32(rb_lb_limit);
+    if (st != NM_EMIT_OK) return st;
+#endif
 
     // Contiguous PKT4: VFD_CNTL_0..6 (legacy full inline) OR VFD_CNTL_1..6 (immutable SDS only,
     // keeping VFD_CNTL_0 inline so set_vertex_buffers is never clobbered at draw time).
@@ -3215,6 +3269,15 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             st = writer.emit_reg32(rb_cntl);
         }
         if (st != NM_EMIT_OK) return st;
+#if NM_PM4_IS_GEN8
+        // tu6_emit_rb_mrt_controls<A8XX>: the SP keeps its own per-MRT blend enable + write mask.
+        st = writer.emit_reg32(SP_MRT_BLEND_CNTL_REG(
+            NM_PM4_CHIP, i,
+            .color_blend_en = bl,
+            .alpha_blend_en = bl,
+            .component_write_mask = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u));
+        if (st != NM_EMIT_OK) return st;
+#endif
     }
 
     // Contiguous PKT4: VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(0..3) (0x9212..0x9215).
@@ -3984,6 +4047,12 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
     NmEmitStatus st = writer.emit_reg32(vfd0);
     if (st != NM_EMIT_OK) return st;
+#if NM_PM4_IS_GEN8
+    // tu6_emit_vs_input<A8XX>: PC_VS_INPUT_CNTL must agree with VFD_CNTL_0.FETCH_CNT.
+    st = writer.emit_reg32(PC_VS_INPUT_CNTL(
+        NM_PM4_CHIP, .instr_cnt = pl.attr_count, .sideband_cnt = writer.vs_sideband_cnt()));
+    if (st != NM_EMIT_OK) return st;
+#endif
 
     // All VFD_VERTEX_BUFFER(i) regs are contiguous at REG_A6XX_VFD_VERTEX_BUFFER_BASE(0) + 4*i
     // (BASE_LO, BASE_HI, SIZE, STRIDE). Coalesce into one PKT4 (max 64 dwords < 127 PKT4 limit).

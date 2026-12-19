@@ -659,6 +659,10 @@ public:
     [[nodiscard]] bool ccu_cntl_emitted() const { return ccu_cntl_emitted_; }
 #endif
     void mark_ccu_cntl_emitted() { ccu_cntl_emitted_ = true; }
+    // A8XX PC_VS_INPUT_CNTL.SIDEBAND_CNT of the bound render pipeline (VS vertex/instance id
+    // sysvals), so set_vertex_buffers can rewrite PC_VS_INPUT_CNTL with the new INSTR_CNT.
+    void set_vs_sideband_cnt(uint32_t n) { vs_sideband_cnt_ = n; }
+    uint32_t vs_sideband_cnt() const { return vs_sideband_cnt_; }
     [[nodiscard]] uint8_t sysmem_mrt_dirty_mask() const { return sysmem_mrt_dirty_mask_; }
     void set_sysmem_mrt_dirty_mask(uint8_t mask) { sysmem_mrt_dirty_mask_ = mask; }
     void reset_sysmem_mrt_dirty_mask() { sysmem_mrt_dirty_mask_ = 0xFFu; }
@@ -769,6 +773,7 @@ private:
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool ccu_cntl_emitted_ = false;
+    uint32_t vs_sideband_cnt_ = 0;
     uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
     bool sysmem_fast_chain_ = false;
     uint32_t sysmem_fast_gras_sc_ = 0u;
