@@ -68,22 +68,22 @@ bool legacy_v34_revision() {
 }
 
 constexpr const char *kRevisionV34AliasRtPre =
-    "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionV34NoAliasRtPre =
-    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionV34AliasRtNoPre =
-    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionV34NoAliasRtNoPre =
-    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v38-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v38-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v38-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v38-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -402,6 +402,21 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             if (ctx->ir3_nosalu) ctx->ir3_nosalu->has_predication = false;
             if (ctx->ir3_nosalu_safe) ctx->ir3_nosalu_safe->has_predication = false;
         }
+        // NativeMetal compiles VS and FS independently at MTLFunction time without
+        // Turnip's link-time safe_constlen recompile fallback. Mesa defaults both
+        // max_const_geom and max_const_frag to 512, allowing greedy preamble/UBO
+        // promotion in large fragment shaders (e.g. QuartzCore fixed_frag_lph_cpf)
+        // to consume all 512 vec4s and fail nm_air_link_vs_fs (eff_vs_cl + eff_fs_cl <= 512).
+        // Partition the 512-vec4 shared graphics constant file statically (128 + 384 = 512).
+        auto apply_gfx_const_partition = [](struct ir3_compiler *c) {
+            if (!c) return;
+            c->max_const_geom = 128;
+            c->max_const_frag = 384;
+        };
+        apply_gfx_const_partition(ctx->ir3);
+        apply_gfx_const_partition(ctx->ir3_safe);
+        apply_gfx_const_partition(ctx->ir3_gfx);
+        apply_gfx_const_partition(ctx->ir3_gfx_safe);
     }
     glsl_type_singleton_init_or_ref();
 #endif
@@ -580,12 +595,17 @@ const char *nm_air_compiler_revision(void) {
         const bool no_w8occ = (no_w8occ_env && no_w8occ_env[0] != '\0' && no_w8occ_env[0] != '0');
         const char *no_txfinc_env = std::getenv("NM_AIR_NO_TXF_FLOOR_INC_OPT");
         const bool no_txfinc = (no_txfinc_env && no_txfinc_env[0] != '\0' && no_txfinc_env[0] != '0');
+        const char *no_f16div_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+        const bool no_f16div = (no_f16div_env && no_f16div_env[0] != '\0' && no_f16div_env[0] != '0');
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v115-tpcap" + std::to_string(fstpcap) +
+        // v116: widen runtime FP16 frcp/fdiv and producer arithmetic chains to FP32 on gen < 8 (FTZ)
+        // and clamp dynamic Tier-2 bindless handles to reserved null slot 0.
+        std::string tag = "air-to-nir-v116-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
+        if (no_f16div) tag += "-nof16div";
         if (icache_unroll_cap != 0) tag += "-iuc" + std::to_string(icache_unroll_cap);
         if (icache_min_total != 900) tag += "-ium" + std::to_string(icache_min_total);
         if (no_iorubo) tag += "-noiorubo";
@@ -665,18 +685,49 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
     nm::air::MtlbArchive arc;
     std::string err;
     if (!nm::air::parse_mtlb(metallib_bytes, metallib_size, verify_sha256 != 0, arc, err)) {
+        const char *log_err = std::getenv("NM_AIR_LOG_ERRORS");
+        if (log_err && log_err[0] != '\0' && log_err[0] != '0') {
+            std::fprintf(stderr, "[NM-AIR] parse_mtlb failed: %s (size=%zu, magic=%02x %02x %02x %02x %02x %02x %02x %02x)\n",
+                         err.c_str(), metallib_size,
+                         metallib_size > 0 ? metallib_bytes[0] : 0, metallib_size > 1 ? metallib_bytes[1] : 0,
+                         metallib_size > 2 ? metallib_bytes[2] : 0, metallib_size > 3 ? metallib_bytes[3] : 0,
+                         metallib_size > 4 ? metallib_bytes[4] : 0, metallib_size > 5 ? metallib_bytes[5] : 0,
+                         metallib_size > 6 ? metallib_bytes[6] : 0, metallib_size > 7 ? metallib_bytes[7] : 0);
+        }
         return NM_AIR_ERR_INVALID_MTLB;
     }
 
     if (arc.functions.empty()) return NM_AIR_OK;
 
-    auto *arr = static_cast<NmAirFunctionDesc *>(
-        std::calloc(arc.functions.size(), sizeof(NmAirFunctionDesc)));
-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
+    if (arc.functions.size() > SIZE_MAX / sizeof(NmAirFunctionDesc)) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    const size_t arr_bytes = arc.functions.size() * sizeof(NmAirFunctionDesc);
+    size_t str_bytes = 0;
+    for (const auto &f : arc.functions) {
+        if (f.name.size() >= SIZE_MAX - str_bytes) {
+            return NM_AIR_ERR_OUT_OF_MEMORY;
+        }
+        str_bytes += f.name.size() + 1u;
+    }
+    if (str_bytes > SIZE_MAX - arr_bytes) {
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
 
+    // Store descriptors and their full NUL-terminated UTF-8 names in one allocation so
+    // arbitrary-length names (e.g. >255-byte CoreImage fused HDR DAG kernels) are never
+    // truncated and nm_air_metallib_free_functions() still releases everything in one free().
+    auto *raw = static_cast<uint8_t *>(std::calloc(1u, arr_bytes + str_bytes));
+    if (!raw) return NM_AIR_ERR_OUT_OF_MEMORY;
+
+    auto *arr = reinterpret_cast<NmAirFunctionDesc *>(raw);
+    char *str_dst = reinterpret_cast<char *>(raw + arr_bytes);
     for (size_t i = 0; i < arc.functions.size(); ++i) {
         const auto &f = arc.functions[i];
-        std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", f.name.c_str());
+        std::memcpy(str_dst, f.name.data(), f.name.size());
+        str_dst[f.name.size()] = '\0';
+        arr[i].name = str_dst;
+        str_dst += f.name.size() + 1u;
         arr[i].stage = f.type;
         arr[i].air_major = f.air_major;
         arr[i].air_minor = f.air_minor;
@@ -728,6 +779,34 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
         return NM_AIR_ERR_INVALID_MTLB;
     }
 
+    struct FcListCache {
+        std::mutex mu;
+        std::unordered_map<std::string, std::vector<NmAirFuncConstInfo>> map;
+    };
+    static FcListCache &fc_cache = *new FcListCache();
+    uint8_t bc_digest[32]{};
+    nm::air::sha256_bytes(bc_ptr, bc_size, bc_digest);
+    std::string fc_key;
+    fc_key.reserve(32u + sizeof(size_t) + 64u);
+    fc_key.append(reinterpret_cast<const char *>(bc_digest), 32u);
+    fc_key.append(reinterpret_cast<const char *>(&bc_size), sizeof(bc_size));
+    if (function_name) fc_key.append(function_name);
+    {
+        std::lock_guard<std::mutex> lk(fc_cache.mu);
+        auto it = fc_cache.map.find(fc_key);
+        if (it != fc_cache.map.end()) {
+            const auto &vec = it->second;
+            if (vec.empty()) return NM_AIR_OK;
+            auto *cached_arr = static_cast<NmAirFuncConstInfo *>(
+                std::calloc(vec.size(), sizeof(NmAirFuncConstInfo)));
+            if (!cached_arr) return NM_AIR_ERR_OUT_OF_MEMORY;
+            std::memcpy(cached_arr, vec.data(), vec.size() * sizeof(NmAirFuncConstInfo));
+            *out_fcs = cached_arr;
+            *out_count = static_cast<uint32_t>(vec.size());
+            return NM_AIR_OK;
+        }
+    }
+
     nm::air::AirModule mod;
     if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
         return NM_AIR_ERR_INVALID_BITCODE;
@@ -735,25 +814,32 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     if (!nm::air::parse_air_metadata(mod, err)) {
         return NM_AIR_ERR_INVALID_BITCODE;
     }
-    if (mod.func_constants.empty()) {
+
+    std::vector<NmAirFuncConstInfo> built(mod.func_constants.size());
+    for (size_t i = 0; i < mod.func_constants.size(); ++i) {
+        const auto &fc = mod.func_constants[i];
+        built[i].index = fc.index;
+        built[i].type = nm::air::encode_air_fc_type_str(fc.type_name);
+        built[i].required = fc.required ? 1u : 0u;
+        built[i].specialized = 0u;
+        std::snprintf(built[i].name, sizeof(built[i].name), "%s", fc.user_name.c_str());
+    }
+    {
+        std::lock_guard<std::mutex> lk(fc_cache.mu);
+        if (fc_cache.map.size() >= 512u) fc_cache.map.clear();
+        fc_cache.map.emplace(std::move(fc_key), built);
+    }
+    if (built.empty()) {
         return NM_AIR_OK;
     }
 
     auto *arr = static_cast<NmAirFuncConstInfo *>(
-        std::calloc(mod.func_constants.size(), sizeof(NmAirFuncConstInfo)));
+        std::calloc(built.size(), sizeof(NmAirFuncConstInfo)));
     if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
-
-    for (size_t i = 0; i < mod.func_constants.size(); ++i) {
-        const auto &fc = mod.func_constants[i];
-        arr[i].index = fc.index;
-        arr[i].type = nm::air::encode_air_fc_type_str(fc.type_name);
-        arr[i].required = fc.required ? 1u : 0u;
-        arr[i].specialized = 0u;
-        std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", fc.user_name.c_str());
-    }
+    std::memcpy(arr, built.data(), built.size() * sizeof(NmAirFuncConstInfo));
 
     *out_fcs = arr;
-    *out_count = static_cast<uint32_t>(mod.func_constants.size());
+    *out_count = static_cast<uint32_t>(built.size());
     return NM_AIR_OK;
 }
 
@@ -1700,11 +1786,18 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         ra.active = active ? 1u : 0u;
 
         uint32_t pointee_tid = UINT32_MAX;
+        bool is_by_val_constant = false;
         if (afn && raw_a.arg_index < afn->arg_type_ids.size()) {
             const uint32_t atid = afn->arg_type_ids[raw_a.arg_index];
-            if (atid < mod.types.size() && mod.types[atid].kind == nm::air::TypeKind::Pointer &&
-                !mod.types[atid].is_opaque_ptr) {
-                pointee_tid = mod.types[atid].elem_type;
+            if (atid < mod.types.size()) {
+                if (mod.types[atid].kind == nm::air::TypeKind::Pointer) {
+                    if (!mod.types[atid].is_opaque_ptr) {
+                        pointee_tid = mod.types[atid].elem_type;
+                    }
+                } else {
+                    pointee_tid = atid;
+                    is_by_val_constant = (raw_a.kind == nm::air::AirArgKind::Buffer && raw_a.address_space == 2u);
+                }
             }
         }
 
@@ -1721,7 +1814,9 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             ra.threadgroup_data_size = sz;
         } else if (raw_a.kind == nm::air::AirArgKind::Buffer ||
                    raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) {
-            ra.type = kMtlArgBuffer;
+            ra.type = (raw_a.is_by_val_constant || is_by_val_constant)
+                          ? 22u /* MTLArgumentTypeConstant (0x16) */
+                          : kMtlArgBuffer;
             ra.access = (raw_a.address_space == 2u) ? kMtlAccessReadOnly : map_air_access_to_mtl(raw_a.access);
             uint32_t align = raw_a.type_align;
             uint32_t sz = raw_a.type_size ? raw_a.type_size : raw_a.buffer_size;
@@ -1764,6 +1859,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             pn.data_size = ra.buffer_data_size;
             pn.access = ra.access;
             pn.is_argument_buffer = (raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) ? 1u : 0u;
+            pn.is_constant_buffer = (raw_a.address_space == 2u) ? 1u : 0u;
             ra.pointer_type_idx = arena.push_node(pn);
         } else if (raw_a.kind == nm::air::AirArgKind::Texture) {
             ra.type = kMtlArgTexture;
@@ -1956,6 +2052,25 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                ? 4u
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
+    lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
+    if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
+        out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0; i < req->ubo_spec_count; ++i) {
+        for (uint32_t j = 0; j < i; ++j) {
+            if (req->ubo_spec_slots[j] == req->ubo_spec_slots[i] &&
+                req->ubo_spec_offsets[j] == req->ubo_spec_offsets[i]) {
+                out_shader->error_detail_utf8 = dup_string("duplicate (slot, offset) in ubo_spec_*");
+                return NM_AIR_ERR_INVALID_ARGUMENT;
+            }
+        }
+        nm::air::LoweringOptions::UboScalarSpec sp{};
+        sp.slot = req->ubo_spec_slots[i];
+        sp.byte_offset = req->ubo_spec_offsets[i];
+        sp.value = req->ubo_spec_values[i];
+        lopts.ubo_specs.push_back(sp);
+    }
     if (req->func_constants && req->func_constant_count > 0) {
         for (uint32_t i = 0; i < req->func_constant_count; ++i) {
             nm::air::FuncConstBinding fb;

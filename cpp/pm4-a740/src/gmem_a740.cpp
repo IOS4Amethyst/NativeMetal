@@ -1700,6 +1700,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      bool skip_ccu_setup,
                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                      bool concurrent_bin) {
+    writer.reset_sysmem_mrt_dirty_mask();
+    writer.invalidate_sysmem_fast_chain();
     NmEmitStatus st = NM_EMIT_OK;
     if (!skip_ccu_setup) {
         // 1. Clean & invalidate CCU (+ blit/resolve cache if dirty) on BR before switching
@@ -1803,9 +1805,11 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     );
     const auto gras_render_init = GRAS_SU_RENDER_CNTL(A7XX, .fs_disable = false);
     const auto sp_render_init = SP_RENDER_CNTL(A7XX, .fs_disable = false);
+    const auto fb_prim_mode =
+        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         A7XX,
-        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+        .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
         .sequenced_thread_distribution = DIST_SCREEN_COORD,
