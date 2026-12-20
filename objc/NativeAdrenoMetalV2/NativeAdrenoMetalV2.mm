@@ -45889,6 +45889,9 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
+// GPU hand-off server for the display driver (sheng-fb-gpu=1): the render server's frames reach the scanout by GPU blit.
+#include "NMV2ScanoutServer.h"
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -45923,6 +45926,9 @@ static Class nm_v2_metal_device_class(void) {
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     nm_v2_fill_base_limits(deviceObj);
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+    nm_v2_scanout::startIfCompositor((id<MTLDevice>)deviceObj, state->_acceleratorPort);
+#endif
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
 @end
