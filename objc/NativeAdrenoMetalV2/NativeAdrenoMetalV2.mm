@@ -45929,6 +45929,7 @@ static Class nm_v2_metal_device_class(void) {
     nm_v2_fill_base_limits(deviceObj);
 #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
     nm_v2_scanout::startIfCompositor((id<MTLDevice>)deviceObj, state->_acceleratorPort);
+    nm_v2_sbshape::deviceCreated(state->_acceleratorPort);
 #endif
     return (NativeAdrenoMetalDevice *)deviceObj;
 }

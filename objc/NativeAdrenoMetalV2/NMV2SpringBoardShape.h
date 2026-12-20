@@ -1,15 +1,26 @@
-// Amethyst (Redmi Note 14 Pro+, 1220x2712 @3x) runs the D94 identity. SpringBoard takes the sensor/island rectangle that every
-// status bar centres on from a table compiled into SpringBoard per screen type
-// (+[UISDisplaySingleRectShape(SpringBoard) sb_displayShapeForScreenType:]); no ADT or MobileGestalt value reaches it, so the
-// D94 island (bottom edge 144 px) puts the status bar below the panel's hole punch. SpringBoard loads this driver (it is a Metal
-// client), so when the bundle loads inside SpringBoard the method is replaced with one that returns the hole-punch rectangle from
-// the panel's Android overlay (config_mainBuiltInDisplayCutout "M 0,0 H -33 V 104 H 33 V 0 H 0 Z": centred, 66 px wide, 0..104 px).
-// Nothing on disk changes. NM_V2_SB_SHAPE=0 in SpringBoard's environment turns it off.
+// Amethyst (Redmi Note 14 Pro+, 1220x2712 @3x) runs the D94 identity. Every status bar centres on the screen's sensor/island
+// rectangle: STUIStatusBarVisualProvider_DynamicSplit / _UIStatusBarVisualProvider_DynamicSplit sensorAreaRect read
+// -[UIScreen _exclusionArea] (a UISDisplaySingleRectShape, in points) on each layout. SpringBoard fills it from a table compiled
+// into SpringBoard per screen type (+[UISDisplaySingleRectShape(SpringBoard) sb_displayShapeForScreenType:]); no ADT or
+// MobileGestalt value reaches it, so the D94 island (bottom edge 144 px) puts the status bar below the panel's hole punch.
+//
+// This driver is loaded by every Metal client (SpringBoard included). Inside a UIKit process it replaces both methods with ones
+// that return the hole-punch rectangle from the panel's Android overlay (config_mainBuiltInDisplayCutout
+// "M 0,0 H -33 V 104 H 33 V 0 H 0 Z": centred, 66 px wide, 0..104 px). The screen-level hook works however late the bundle loads,
+// because the status bar asks again on every layout. A screen without an island (original nil) is left alone. Nothing on disk
+// changes. NM_V2_SB_SHAPE=0 in a process's environment turns it off.
+//
+// gpu28a showed the status bar unmoved with only the SpringBoard table hooked (installed after SpringBoard had built its display
+// context, presumably), so SpringBoard now also reports, as its [gpu client text] row, which hooks are in and how often they ran.
 #pragma once
 #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <atomic>
+#include <dlfcn.h>
+#include <mach/mach.h>
 #include <objc/runtime.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,29 +33,108 @@ namespace nm_v2_sbshape {
 // Panel geometry in pixels (native orientation) and its scale.
 constexpr double kPanelWidthPx = 1220.0, kHoleWidthPx = 66.0, kHoleBottomPx = 104.0, kScale = 3.0;
 
-static IMP gOriginal = nullptr;
+static IMP gTableOriginal = nullptr, gScreenOriginal = nullptr;
+static std::atomic<uint32_t> gInstalled{0};           // bit 0 table hook, bit 1 screen hook
+static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
+static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
+static std::atomic<uint64_t> gNextReport{1};
 
-static id shapeForScreenType(id self, SEL cmd, long long screenType) {
-    id original = gOriginal ? ((id (*)(id, SEL, long long))gOriginal)(self, cmd, screenType) : nil;
-    // Only the screen types that have an island get a shape; keep "none" as none.
-    if (!original) return original;
-    Class shapeClass = NSClassFromString(@"UISDisplaySingleRectShape");
-    if (!shapeClass) return original;
-    const CGRect hole = CGRectMake((kPanelWidthPx - kHoleWidthPx) / 2.0 / kScale, 0.0, kHoleWidthPx / kScale, kHoleBottomPx / kScale);
-    id<NMV2RectShape> shape = [(id<NMV2RectShape>)[shapeClass alloc] initWithRect:hole];
-    return shape ? (id)shape : original;
+static id holeShape(void) {
+    static id shape = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class shapeClass = NSClassFromString(@"UISDisplaySingleRectShape");
+        if (!shapeClass) return;
+        const CGRect hole = CGRectMake((kPanelWidthPx - kHoleWidthPx) / 2.0 / kScale, 0.0, kHoleWidthPx / kScale, kHoleBottomPx / kScale);
+        shape = [(id<NMV2RectShape>)[shapeClass alloc] initWithRect:hole];
+    });
+    return shape;
 }
 
-__attribute__((constructor)) static void install(void) {
-    const char *prog = getprogname();
-    if (!prog || strcmp(prog, "SpringBoard") != 0) return;
+// One line into this process's [gpu client text] row: the accelerator refuses 0x4147xxxx opens but records 0x7fff (start a line)
+// and 0x7000|c (a character) from processes other than the render server.
+static void report(void) {
+    const mach_port_t service = gService.load(std::memory_order_acquire);
+    if (service == MACH_PORT_NULL) return;
+    using OpenFn = kern_return_t (*)(mach_port_t, task_port_t, uint32_t, mach_port_t *);
+    using CloseFn = kern_return_t (*)(mach_port_t);
+    static void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    static OpenFn openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
+    static CloseFn closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
+    if (!openFn || !closeFn) return;
+    char line[60];
+    snprintf(line, sizeof line, "SBS h%u t%llu s%llu n%llu", gInstalled.load(), (unsigned long long)gTableCalls.load(),
+             (unsigned long long)gScreenCalls.load(), (unsigned long long)gScreenNil.load());
+    auto send = [&](uint32_t v) {
+        mach_port_t c = MACH_PORT_NULL;
+        if (openFn(service, mach_task_self(), 0x41470000u | v, &c) == KERN_SUCCESS && c != MACH_PORT_NULL) closeFn(c);
+    };
+    send(0x7fff);
+    for (const char *p = line; *p; ++p) send(0x7000u | (uint8_t)*p);
+}
+
+// Reports at 1, 4, 16, 64, ... screen-hook calls (and on install), so the row ends with a late count without a send per layout.
+static void maybeReport(uint64_t calls) {
+    uint64_t next = gNextReport.load(std::memory_order_relaxed);
+    if (calls < next || !gNextReport.compare_exchange_strong(next, next * 4, std::memory_order_relaxed)) return;
+    report();
+}
+
+static id tableShape(id self, SEL cmd, long long screenType) {
+    id original = gTableOriginal ? ((id (*)(id, SEL, long long))gTableOriginal)(self, cmd, screenType) : nil;
+    gTableCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!original) return original;
+    id shape = holeShape();
+    return shape ? shape : original;
+}
+
+static id screenExclusionArea(id self, SEL cmd) {
+    id original = gScreenOriginal ? ((id (*)(id, SEL))gScreenOriginal)(self, cmd) : nil;
+    const uint64_t calls = gScreenCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!original) gScreenNil.fetch_add(1, std::memory_order_relaxed);
+    maybeReport(calls);
+    if (!original) return original;
+    id shape = holeShape();
+    return shape ? shape : original;
+}
+
+static bool wanted(void) {
     const char *env = getenv("NM_V2_SB_SHAPE");
-    if (env && env[0] == '0') return;
-    Class shapeClass = objc_getClass("UISDisplaySingleRectShape");
-    if (!shapeClass) return;
-    Method m = class_getClassMethod(shapeClass, sel_registerName("sb_displayShapeForScreenType:"));
-    if (!m) return;
-    gOriginal = method_setImplementation(m, (IMP)shapeForScreenType);
+    return !(env && env[0] == '0') && objc_getClass("UIScreen");
+}
+
+static void installHooks(void) {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true) || !wanted()) return;
+    uint32_t bits = 0;
+    if (Class shapeClass = objc_getClass("UISDisplaySingleRectShape")) {
+        if (Method m = class_getClassMethod(shapeClass, sel_registerName("sb_displayShapeForScreenType:"))) {
+            gTableOriginal = method_setImplementation(m, (IMP)tableShape);
+            bits |= 1;
+        }
+    }
+    if (Class screen = objc_getClass("UIScreen")) {
+        if (Method m = class_getInstanceMethod(screen, sel_registerName("_exclusionArea"))) {
+            gScreenOriginal = method_setImplementation(m, (IMP)screenExclusionArea);
+            bits |= 2;
+        }
+    }
+    gInstalled.store(bits, std::memory_order_release);
+}
+
+// Earliest point: the bundle's load.
+__attribute__((constructor)) static void installAtLoad(void) {
+    const char *prog = getprogname();
+    if (prog && !strcmp(prog, "SpringBoard")) installHooks();
+}
+
+// The device's creation: the accelerator connection exists, so SpringBoard can report.
+static void deviceCreated(mach_port_t service) {
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "SpringBoard")) return;
+    installHooks();
+    mach_port_t expected = MACH_PORT_NULL;
+    if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) report();
 }
 
 }  // namespace nm_v2_sbshape
