@@ -47,7 +47,6 @@ static IMP gTableOriginal = nullptr, gScreenOriginal = nullptr, gInsetsOriginal 
 static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 2 island size, 3 island inset
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
 static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
-static std::atomic<uint64_t> gNextReport{1};
 
 static id holeShape(void) {
     static id shape = nil;
@@ -61,6 +60,10 @@ static id holeShape(void) {
     return shape;
 }
 
+// gpu29: touches reached IOHID (1679 reports, result 0) but SpringBoard did not respond; the only userspace change from gpu28a
+// (touch fine) was the screen hook and the synchronous report (~25 IOServiceOpen round trips on the main thread, from inside a
+// layout). Reporting now runs once, 20 s after install, on a background queue, and nothing in a hook blocks.
+//
 // One line into this process's [gpu client text] row: the accelerator refuses 0x4147xxxx opens but records 0x7fff (start a line)
 // and 0x7000|c (a character) from processes other than the render server.
 static void report(void) {
@@ -83,11 +86,8 @@ static void report(void) {
     for (const char *p = line; *p; ++p) send(0x7000u | (uint8_t)*p);
 }
 
-// Reports at 1, 4, 16, 64, ... screen-hook calls (and on install), so the row ends with a late count without a send per layout.
-static void maybeReport(uint64_t calls) {
-    uint64_t next = gNextReport.load(std::memory_order_relaxed);
-    if (calls < next || !gNextReport.compare_exchange_strong(next, next * 4, std::memory_order_relaxed)) return;
-    report();
+static void reportLater(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{report();});
 }
 
 static id tableShape(id self, SEL cmd, long long screenType) {
@@ -100,9 +100,8 @@ static id tableShape(id self, SEL cmd, long long screenType) {
 
 static id screenExclusionArea(id self, SEL cmd) {
     id original = gScreenOriginal ? ((id (*)(id, SEL))gScreenOriginal)(self, cmd) : nil;
-    const uint64_t calls = gScreenCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    gScreenCalls.fetch_add(1, std::memory_order_relaxed);
     if (!original) gScreenNil.fetch_add(1, std::memory_order_relaxed);
-    maybeReport(calls);
     if (!original) return original;
     id shape = holeShape();
     return shape ? shape : original;
@@ -162,7 +161,7 @@ static void deviceCreated(mach_port_t service) {
     if (!prog || strcmp(prog, "SpringBoard")) return;
     installHooks();
     mach_port_t expected = MACH_PORT_NULL;
-    if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) report();
+    if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) reportLater();
 }
 
 }  // namespace nm_v2_sbshape
