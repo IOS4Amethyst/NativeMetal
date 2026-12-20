@@ -51,8 +51,12 @@ struct NMV2Insets {double top, left, bottom, right;};
 
 static IMP gTableOriginal = nullptr, gScreenOriginal = nullptr, gInsetsOriginal = nullptr, gFrameOriginal = nullptr;
 // gpu30: "top half of island is cut off" although _frameForSensorRegionInBounds: should give y = 2.33 pt. The last bounds it was
-// given and the frame it returned (tenths of a point) go into the report, to see where the shift comes from.
-static std::atomic<int32_t> gFrameIn[4], gFrameOut[4];
+// given and the frame it returned (tenths of a point) go into the report, to see where the shift comes from. Only on the lock screen
+// (unlocked it is right), so up to four distinct bounds/frame pairs are kept, in order of first use, not just the last.
+constexpr unsigned kFrameSlots = 4;
+static std::atomic<int32_t> gFrames[kFrameSlots][8];
+static std::atomic<uint32_t> gFrameUsed{0};
+static std::atomic<bool> gFrameLock{false};
 static std::atomic<uint64_t> gFrameCalls{0};
 static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 2 island size, 3 island inset
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
@@ -86,11 +90,15 @@ static void report(void) {
     static OpenFn openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
     static CloseFn closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
     if (!openFn || !closeFn) return;
-    char line[160];
-    snprintf(line, sizeof line, "SBS h%u t%llu s%llu n%llu f%llu b%d,%d,%d,%d r%d,%d,%d,%d", gInstalled.load(),
-             (unsigned long long)gTableCalls.load(), (unsigned long long)gScreenCalls.load(), (unsigned long long)gScreenNil.load(),
-             (unsigned long long)gFrameCalls.load(), gFrameIn[0].load(), gFrameIn[1].load(), gFrameIn[2].load(), gFrameIn[3].load(),
-             gFrameOut[0].load(), gFrameOut[1].load(), gFrameOut[2].load(), gFrameOut[3].load());
+    char line[320];
+    int n = snprintf(line, sizeof line, "SBS h%u t%llu s%llu n%llu f%llu", gInstalled.load(), (unsigned long long)gTableCalls.load(),
+                     (unsigned long long)gScreenCalls.load(), (unsigned long long)gScreenNil.load(), (unsigned long long)gFrameCalls.load());
+    const uint32_t used = gFrameUsed.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < used && n > 0 && n < (int)sizeof line; ++i) {
+        auto &f = gFrames[i];
+        n += snprintf(line + n, sizeof line - n, " b%d,%d,%d,%d>%d,%d,%d,%d", f[0].load(), f[1].load(), f[2].load(), f[3].load(),
+                      f[4].load(), f[5].load(), f[6].load(), f[7].load());
+    }
     auto send = [&](uint32_t v) {
         mach_port_t c = MACH_PORT_NULL;
         if (openFn(service, mach_task_self(), 0x41470000u | v, &c) == KERN_SUCCESS && c != MACH_PORT_NULL) closeFn(c);
@@ -106,16 +114,27 @@ static void reportLater(void) {
                        ^{report();});
 }
 
-static void storeRect(std::atomic<int32_t> *to, CGRect r) {
-    to[0].store(int32_t(r.origin.x * 10), std::memory_order_relaxed); to[1].store(int32_t(r.origin.y * 10), std::memory_order_relaxed);
-    to[2].store(int32_t(r.size.width * 10), std::memory_order_relaxed); to[3].store(int32_t(r.size.height * 10), std::memory_order_relaxed);
+static void rememberFrame(CGRect in, CGRect out) {
+    const int32_t v[8] = {int32_t(in.origin.x * 10), int32_t(in.origin.y * 10), int32_t(in.size.width * 10), int32_t(in.size.height * 10),
+                          int32_t(out.origin.x * 10), int32_t(out.origin.y * 10), int32_t(out.size.width * 10), int32_t(out.size.height * 10)};
+    if (gFrameLock.exchange(true, std::memory_order_acquire)) return;    // never wait inside a layout; a skipped sample is fine
+    const uint32_t used = gFrameUsed.load(std::memory_order_relaxed);
+    bool seen = false;
+    for (uint32_t i = 0; i < used && !seen; ++i) {
+        seen = true;
+        for (unsigned k = 0; k < 8; ++k) seen = seen && gFrames[i][k].load(std::memory_order_relaxed) == v[k];
+    }
+    if (!seen && used < kFrameSlots) {
+        for (unsigned k = 0; k < 8; ++k) gFrames[used][k].store(v[k], std::memory_order_relaxed);
+        gFrameUsed.store(used + 1, std::memory_order_release);
+    }
+    gFrameLock.store(false, std::memory_order_release);
 }
 
 static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
     const CGRect frame = gFrameOriginal ? ((CGRect (*)(id, SEL, CGRect))gFrameOriginal)(self, cmd, bounds) : CGRectZero;
     gFrameCalls.fetch_add(1, std::memory_order_relaxed);
-    storeRect(gFrameIn, bounds);
-    storeRect(gFrameOut, frame);
+    rememberFrame(bounds, frame);
     return frame;
 }
 
