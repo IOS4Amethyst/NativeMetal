@@ -10,6 +10,12 @@
 // because the status bar asks again on every layout. A screen without an island (original nil) is left alone. Nothing on disk
 // changes. NM_V2_SB_SHAPE=0 in a process's environment turns it off.
 //
+// gpu29 moved the status bar (SBS h3 t0 s16: the table hook never ran, the screen hook did). The Dynamic Island does not read
+// either: SBSystemApertureViewController _frameForSensorRegionInBounds: sizes it from -[SBUISystemApertureLayoutMetrics
+// sensorRegionSize] (125 x 37.33 pt for subtype 2622) and places it at -minimumScreenEdgeInsets.top (14 pt), both per-subtype
+// constants in SpringBoardUIServices. Both are hooked too, so the idle island is a 90 px circle centred on the hole
+// (7..97 px, centre 52 px) and the status bar's exclusion rectangle is the same circle; the side insets stay as they were.
+//
 // gpu28a showed the status bar unmoved with only the SpringBoard table hooked (installed after SpringBoard had built its display
 // context, presumably), so SpringBoard now also reports, as its [gpu client text] row, which hooks are in and how often they ran.
 #pragma once
@@ -31,10 +37,14 @@
 namespace nm_v2_sbshape {
 
 // Panel geometry in pixels (native orientation) and its scale.
-constexpr double kPanelWidthPx = 1220.0, kHoleWidthPx = 66.0, kHoleBottomPx = 104.0, kScale = 3.0;
+constexpr double kPanelWidthPx = 1220.0, kScale = 3.0;
+// The island (and the status bar's exclusion rectangle): a kIslandPx circle whose top sits kIslandTopPx below the panel edge.
+constexpr double kIslandPx = 90.0, kIslandTopPx = 7.0;
+struct NMV2Size {double width, height;};
+struct NMV2Insets {double top, left, bottom, right;};
 
-static IMP gTableOriginal = nullptr, gScreenOriginal = nullptr;
-static std::atomic<uint32_t> gInstalled{0};           // bit 0 table hook, bit 1 screen hook
+static IMP gTableOriginal = nullptr, gScreenOriginal = nullptr, gInsetsOriginal = nullptr;
+static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 2 island size, 3 island inset
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
 static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
 static std::atomic<uint64_t> gNextReport{1};
@@ -45,7 +55,7 @@ static id holeShape(void) {
     dispatch_once(&once, ^{
         Class shapeClass = NSClassFromString(@"UISDisplaySingleRectShape");
         if (!shapeClass) return;
-        const CGRect hole = CGRectMake((kPanelWidthPx - kHoleWidthPx) / 2.0 / kScale, 0.0, kHoleWidthPx / kScale, kHoleBottomPx / kScale);
+        const CGRect hole = CGRectMake((kPanelWidthPx - kIslandPx) / 2.0 / kScale, kIslandTopPx / kScale, kIslandPx / kScale, kIslandPx / kScale);
         shape = [(id<NMV2RectShape>)[shapeClass alloc] initWithRect:hole];
     });
     return shape;
@@ -98,6 +108,14 @@ static id screenExclusionArea(id self, SEL cmd) {
     return shape ? shape : original;
 }
 
+static NMV2Size islandSize(id, SEL) {return {kIslandPx / kScale, kIslandPx / kScale};}
+
+static NMV2Insets islandInsets(id self, SEL cmd) {
+    NMV2Insets insets = gInsetsOriginal ? ((NMV2Insets (*)(id, SEL))gInsetsOriginal)(self, cmd) : NMV2Insets{};
+    insets.top = kIslandTopPx / kScale;
+    return insets;
+}
+
 static bool wanted(void) {
     const char *env = getenv("NM_V2_SB_SHAPE");
     return !(env && env[0] == '0') && objc_getClass("UIScreen");
@@ -117,6 +135,16 @@ static void installHooks(void) {
         if (Method m = class_getInstanceMethod(screen, sel_registerName("_exclusionArea"))) {
             gScreenOriginal = method_setImplementation(m, (IMP)screenExclusionArea);
             bits |= 2;
+        }
+    }
+    if (Class metrics = objc_getClass("SBUISystemApertureLayoutMetrics")) {
+        if (Method m = class_getInstanceMethod(metrics, sel_registerName("sensorRegionSize"))) {
+            method_setImplementation(m, (IMP)islandSize);
+            bits |= 4;
+        }
+        if (Method m = class_getInstanceMethod(metrics, sel_registerName("minimumScreenEdgeInsets"))) {
+            gInsetsOriginal = method_setImplementation(m, (IMP)islandInsets);
+            bits |= 8;
         }
     }
     gInstalled.store(bits, std::memory_order_release);
