@@ -201,10 +201,8 @@ private:
             swap.height != height_ || swap.stride < row || !swap.bytes || swap.stride * (swap.height - 1) + row > swap.bytes)
             return false;
         @autoreleasepool {
-            // The kernel maps every offered frame afresh, so the source is imported per frame.
             const size_t bytes = (size_t)((swap.bytes + page - 1) & ~(uint64_t)(page - 1));
-            id<MTLBuffer> source = [device_ newBufferWithBytesNoCopy:(void *)(uintptr_t)swap.address length:bytes
-                                                             options:MTLResourceStorageModeShared deallocator:nil];
+            id<MTLBuffer> source = sourceFor(swap.reserved, swap.address, bytes);
             if (!source) return false;
             id<MTLCommandBuffer> commands = [queue_ commandBuffer];
             id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
@@ -237,6 +235,28 @@ private:
             [commands waitUntilCompleted];
             return commands.status == MTLCommandBufferStatusCompleted;
         }
+    }
+
+    // The kernel keeps each compositor surface's mapping under an id (Swap.reserved, 0: this frame only) and keeps more of them (6) than
+    // this cache, so a cached import still has its pages. Importing 13 MB per frame cost a BoMap and a BoFree each (gpu25: ~23 ms per
+    // copy, 77 GB mapped in 574 s); the stock GpuScanoutPresenter caches the same way.
+    static constexpr unsigned kSources = 4;
+    struct Source { uint32_t mapping; uint64_t address; size_t bytes; uint64_t used; id<MTLBuffer> buffer; };
+    Source sources_[kSources] = {};
+    uint64_t uses_ = 0;
+    id<MTLBuffer> sourceFor(uint32_t mapping, uint64_t address, size_t bytes) {
+        if (!mapping)
+            return [device_ newBufferWithBytesNoCopy:(void *)(uintptr_t)address length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+        unsigned victim = 0;
+        for (unsigned i = 0; i < kSources; ++i) {
+            Source &s = sources_[i];
+            if (s.buffer && s.mapping == mapping && s.address == address && s.bytes == bytes) {s.used = ++uses_; return s.buffer;}
+            if (!sources_[i].buffer || sources_[i].used < sources_[victim].used) victim = i;
+        }
+        id<MTLBuffer> buffer = [device_ newBufferWithBytesNoCopy:(void *)(uintptr_t)address length:bytes
+                                                         options:MTLResourceStorageModeShared deallocator:nil];
+        if (buffer) sources_[victim] = {mapping, address, bytes, ++uses_, buffer};
+        return buffer;
     }
 
     id<MTLDevice> device_;
