@@ -65,7 +65,7 @@ static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
 static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
 static std::atomic<void *> gController{nullptr};   // SBSystemApertureViewController lives as long as SpringBoard
-static std::atomic<uint64_t> gCurtainFixes{0};
+static std::atomic<uint64_t> gCurtainFixes{0}, gCurtainCalls{0};
 static std::atomic<double> gSensorX{0}, gSensorY{0}, gSensorW{0}, gSensorH{0};
 
 // gpu31: the island was centred where the D94's would be on the lock screen only (top at the hole's middle) while
@@ -118,7 +118,7 @@ static id holeShape(void) {
 // in apps, although every frame SpringBoard computed through the hooks was y 2.3 pt. The second line is what is on screen: up to
 // three visible views under the aperture controller's view whose class name has Container, Curtain or Jindo in it, in screen
 // points (x,y,w,h), each prefixed with the class name's last letter before "View", e.g. "SBV r155,2,30,30 n147,14,125,37".
-static char gViewLine[64];
+static char gViewLine[64], gNameLine[64];
 static std::atomic<bool> gViewLineReady{false};
 
 static void collectViews(void) {    // main queue
@@ -149,6 +149,10 @@ static void collectViews(void) {    // main queue
             const char *end = strstr(name, "View");
             const char tag = end && end > name ? end[-1] : name[strlen(name) - 1];
             if (r.size.width >= 1 && r.size.height >= 1 && n > 0 && n < (int)sizeof line - 1) {
+                if (tag == 'n' && !gNameLine[0]) {
+                    id parent = ((IdFn)objc_msgSend)(v, sel_registerName("superview"));
+                    snprintf(gNameLine, sizeof gNameLine, "SBN %s<%s", name, parent ? object_getClassName(parent) : "-");
+                }
                 n += snprintf(line + n, sizeof line - n, " %c%d,%d,%d,%d/%d,%d", tag, (int)r.origin.x, (int)r.origin.y, (int)r.size.width,
                               (int)r.size.height, (int)b.size.width, (int)b.size.height);
                 ++found;
@@ -168,8 +172,9 @@ static void report(void) {
     // The kernel keeps 63 characters per process: hooks, frame calls, then per distinct pair the bounds' y and height (whole points)
     // and the frame's y (tenths of a point), e.g. "SBS h31 f40 0,904:23 -41,904:23".
     char line[64];
-    int n = snprintf(line, sizeof line, "SBS h%u f%llu d%llu c%llu", gInstalled.load(), (unsigned long long)gFrameCalls.load(),
-                     (unsigned long long)gThisDeviceCalls.load(), (unsigned long long)gCurtainFixes.load());
+    int n = snprintf(line, sizeof line, "SBS h%u f%llu d%llu c%llu/%llu", gInstalled.load(), (unsigned long long)gFrameCalls.load(),
+                     (unsigned long long)gThisDeviceCalls.load(), (unsigned long long)gCurtainFixes.load(),
+                     (unsigned long long)gCurtainCalls.load());
     const uint32_t used = gFrameUsed.load(std::memory_order_acquire);
     for (uint32_t i = 0; i < used && n > 0 && n < (int)sizeof line; ++i) {
         auto &f = gFrames[i];
@@ -198,11 +203,12 @@ static void sendLine(const char *line) {
 // The counters at 20 s, then every 30 s the on-screen views and the counters in turn, for the whole session (the lock screen and
 // apps both matter; the log samples the row periodically). Collecting is a short walk on the main queue; sending stays off it.
 static void reportTick(unsigned tick) {
-    if (tick & 1) {
+    if (tick % 3) {
+        const bool names = tick % 3 == 2;
         dispatch_async(dispatch_get_main_queue(), ^{
             collectViews();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                if (gViewLineReady.load(std::memory_order_acquire)) sendLine(gViewLine);
+                if (gViewLineReady.load(std::memory_order_acquire)) sendLine(names && gNameLine[0] ? gNameLine : gViewLine);
             });
         });
     } else {
@@ -283,6 +289,7 @@ static bool wanted(void) {
 static IMP gCurtainSetFrame = nullptr, gCurtainSetBounds = nullptr, gCurtainSetCenter = nullptr;
 
 static void pinCurtain(id view) {
+    gCurtainCalls.fetch_add(1, std::memory_order_relaxed);
     static thread_local bool busy = false;
     if (busy || !gCurtainSetFrame) return;
     const double h = gSensorH.load(std::memory_order_acquire);
