@@ -406,8 +406,33 @@ static void installHooks(void) {
     gInstalled.store(bits, std::memory_order_release);
 }
 
+// gpu37 photo: a second, rounder corner inside the panel's. UIKit takes the display corner radius from its per-screen-type table
+// (D94: about 62 pt), and concentric/glass UI and SpringBoard's app clipping round to it; the panel's corners are 104 px
+// (FrameworksOverlayAmethyst rounded_corner_radius_top/bottom), 34.67 pt. Both UIScreen accessors return that in every UIKit
+// process that loads this bundle; a screen reporting 0 (no rounded corners, e.g. an external display) is left alone.
+constexpr double kPanelCornerPx = 104.0;
+static IMP gCornerOriginal = nullptr, gCornerIgnoringZoomOriginal = nullptr;
+static double cornerRadius(id self, SEL cmd) {
+    const double original = gCornerOriginal ? ((double (*)(id, SEL))gCornerOriginal)(self, cmd) : 0;
+    return original > 0 ? kPanelCornerPx / kScale : original;
+}
+static double cornerRadiusIgnoringZoom(id self, SEL cmd) {
+    const double original = gCornerIgnoringZoomOriginal ? ((double (*)(id, SEL))gCornerIgnoringZoomOriginal)(self, cmd) : 0;
+    return original > 0 ? kPanelCornerPx / kScale : original;
+}
+static void installCornerHooks(void) {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true) || !wanted()) return;
+    Class screen = objc_getClass("UIScreen");
+    if (Method m = class_getInstanceMethod(screen, sel_registerName("_displayCornerRadius")))
+        gCornerOriginal = method_setImplementation(m, (IMP)cornerRadius);
+    if (Method m = class_getInstanceMethod(screen, sel_registerName("_displayCornerRadiusIgnoringZoom")))
+        gCornerIgnoringZoomOriginal = method_setImplementation(m, (IMP)cornerRadiusIgnoringZoom);
+}
+
 // Earliest point: the bundle's load.
 __attribute__((constructor)) static void installAtLoad(void) {
+    installCornerHooks();
     const char *prog = getprogname();
     if (prog && !strcmp(prog, "SpringBoard")) installHooks();
 }
