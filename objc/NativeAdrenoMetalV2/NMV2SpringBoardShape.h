@@ -132,7 +132,7 @@ static void rememberFrame(CGRect in, CGRect out) {
 }
 
 static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
-    const CGRect frame = gFrameOriginal ? ((CGRect (*)(id, SEL, CGRect))gFrameOriginal)(self, cmd, bounds) : CGRectZero;
+    const CGRect frame = gFrameOriginal ? ((CGRect (*)(id, SEL, CGRect))gFrameOriginal)(self, cmd, bounds) : CGRect{};
     gFrameCalls.fetch_add(1, std::memory_order_relaxed);
     rememberFrame(bounds, frame);
     return frame;
