@@ -40,7 +40,7 @@ namespace nm_v2_sbshape {
 // Panel geometry in pixels (native orientation) and its scale.
 constexpr double kPanelWidthPx = 1220.0, kScale = 3.0;
 // The island (and the status bar's exclusion rectangle): a kIslandPx circle whose top sits kIslandTopPx below the panel edge.
-constexpr double kIslandPx = 90.0, kIslandTopPx = 7.0;
+constexpr double kIslandPx = 90.0, kIslandTopPx = 13.0;   // gpu37: "fixed … lower it a little": 7 -> 13 px
 // The status bar lays the time and battery out either side of the exclusion rectangle; the D94's own island width (125 pt) puts
 // them where its layout was designed to (gpu30 with the 30 pt circle: "time and battery can be moved a bit further out").
 // gpu31 (125 pt centred): "move it more further out", and the battery sat closer to the camera than the time, so the rectangle is
@@ -48,7 +48,7 @@ constexpr double kIslandPx = 90.0, kIslandTopPx = 7.0;
 constexpr double kExclusionLeftPx = 366.0, kExclusionWidthPx = 525.0;   // gpu32: "a bit further out again": 122..297 pt
 // The status bar centres on the rectangle vertically; 6 px (2 pt) below the island lines its text up with the hole (gpu30 feedback:
 // "could be lowered a little bit").
-constexpr double kExclusionDropPx = 6.0;
+constexpr double kExclusionDropPx = 0.0;   // status bar unchanged (top 13 px) after the island moved down 6 px
 struct NMV2Size {double width, height;};
 struct NMV2Insets {double top, left, bottom, right;};
 
