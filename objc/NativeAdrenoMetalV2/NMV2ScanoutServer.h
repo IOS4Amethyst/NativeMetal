@@ -136,7 +136,9 @@ public:
             mach_vm_address_t address = 0;
             mach_vm_size_t length = 0;
             status = link_.map(link_.conn, kScanoutMemoryType, mach_task_self(), &address, &length, kMapAnywhereInhibitCache);
-            if (status || !address || (address & (page - 1)) || length < bytes) {
+            // The driver reports the framebuffer's exact size (13234560, not a page multiple); the mapping itself
+            // covers whole pages, so the page-rounded import stays inside it (as the stock GpuScanoutClient does).
+            if (status || !address || (address & (page - 1)) || length < mode.bytes) {
                 error = status ? status : -1;
                 snprintf(detail, sizeof detail, "a%llx l%llu", (unsigned long long)address, (unsigned long long)length);
                 os_log_error(scanoutLog(), "scanout: map failed rc=0x%x len=%llu", (unsigned)status, (unsigned long long)length);
