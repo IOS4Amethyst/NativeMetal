@@ -45891,6 +45891,7 @@ static Class nm_v2_metal_device_class(void) {
 
 // GPU hand-off server for the display driver (sheng-fb-gpu=1): the render server's frames reach the scanout by GPU blit.
 #include "NMV2ScanoutServer.h"
+#include "NMV2SpringBoardShape.h"
 
 @implementation NativeAdrenoMetalDevice
 
