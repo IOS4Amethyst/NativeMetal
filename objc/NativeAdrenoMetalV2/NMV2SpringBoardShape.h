@@ -25,6 +25,7 @@
 #include <atomic>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,15 +111,57 @@ static id holeShape(void) {
 //
 // One line into this process's [gpu client text] row: the accelerator refuses 0x4147xxxx opens but records 0x7fff (start a line)
 // and 0x7000|c (a character) from processes other than the render server.
+// gpu33 photos: the island is drawn at the stock D94 place (top 14 pt, about 37 pt tall, below the hole) on the lock screen and
+// in apps, although every frame SpringBoard computed through the hooks was y 2.3 pt. The second line is what is on screen: up to
+// three visible views under the aperture controller's view whose class name has Container, Curtain or Jindo in it, in screen
+// points (x,y,w,h), each prefixed with the class name's last letter before "View", e.g. "SBV r155,2,30,30 n147,14,125,37".
+static char gViewLine[64];
+static std::atomic<bool> gViewLineReady{false};
+
+static void collectViews(void) {    // main queue
+    id controller = (__bridge id)gController.load(std::memory_order_relaxed);
+    if (!controller) return;
+    using IdFn = id (*)(id, SEL);
+    using RectFn = CGRect (*)(id, SEL);
+    using ConvFn = CGRect (*)(id, SEL, CGRect, id);
+    using BoolFn = BOOL (*)(id, SEL);
+    using DblFn = double (*)(id, SEL);
+    id root = ((IdFn)objc_msgSend)(controller, sel_registerName("view"));
+    if (!root) return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "SBV");
+    unsigned found = 0, seen = 0;
+    id stack[64];
+    unsigned depth = 0;
+    stack[depth++] = root;
+    while (depth && seen < 400) {
+        id v = stack[--depth];
+        ++seen;
+        const char *name = object_getClassName(v);
+        const bool hidden = ((BoolFn)objc_msgSend)(v, sel_registerName("isHidden")) || ((DblFn)objc_msgSend)(v, sel_registerName("alpha")) <= 0.01;
+        if (hidden) continue;
+        if (found < 3 && (strstr(name, "Container") || strstr(name, "Curtain") || strstr(name, "Jindo"))) {
+            const CGRect b = ((RectFn)objc_msgSend)(v, sel_registerName("bounds"));
+            const CGRect r = ((ConvFn)objc_msgSend)(v, sel_registerName("convertRect:toView:"), b, nil);
+            const char *end = strstr(name, "View");
+            const char tag = end && end > name ? end[-1] : name[strlen(name) - 1];
+            if (r.size.width >= 1 && r.size.height >= 1 && n > 0 && n < (int)sizeof line - 1) {
+                n += snprintf(line + n, sizeof line - n, " %c%d,%d,%d,%d", tag, (int)r.origin.x, (int)r.origin.y, (int)r.size.width,
+                              (int)r.size.height);
+                ++found;
+            }
+        }
+        id subs = ((IdFn)objc_msgSend)(v, sel_registerName("subviews"));
+        const NSUInteger count = subs ? [(NSArray *)subs count] : 0;
+        for (NSUInteger i = count; i > 0 && depth < 64; --i) stack[depth++] = [(NSArray *)subs objectAtIndex:i - 1];
+    }
+    snprintf(gViewLine, sizeof gViewLine, "%s", line);
+    gViewLineReady.store(true, std::memory_order_release);
+}
+
+static void sendLine(const char *line);
+
 static void report(void) {
-    const mach_port_t service = gService.load(std::memory_order_acquire);
-    if (service == MACH_PORT_NULL) return;
-    using OpenFn = kern_return_t (*)(mach_port_t, task_port_t, uint32_t, mach_port_t *);
-    using CloseFn = kern_return_t (*)(mach_port_t);
-    static void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
-    static OpenFn openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
-    static CloseFn closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
-    if (!openFn || !closeFn) return;
     // The kernel keeps 63 characters per process: hooks, frame calls, then per distinct pair the bounds' y and height (whole points)
     // and the frame's y (tenths of a point), e.g. "SBS h31 f40 0,904:23 -41,904:23".
     char line[64];
@@ -129,6 +172,18 @@ static void report(void) {
         auto &f = gFrames[i];
         n += snprintf(line + n, sizeof line - n, " %d,%d:%d", f[1].load() / 10, f[3].load() / 10, f[5].load());
     }
+    sendLine(line);
+}
+
+static void sendLine(const char *line) {
+    const mach_port_t service = gService.load(std::memory_order_acquire);
+    if (service == MACH_PORT_NULL) return;
+    using OpenFn = kern_return_t (*)(mach_port_t, task_port_t, uint32_t, mach_port_t *);
+    using CloseFn = kern_return_t (*)(mach_port_t);
+    static void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    static OpenFn openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
+    static CloseFn closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
+    if (!openFn || !closeFn) return;
     auto send = [&](uint32_t v) {
         mach_port_t c = MACH_PORT_NULL;
         if (openFn(service, mach_task_self(), 0x41470000u | v, &c) == KERN_SUCCESS && c != MACH_PORT_NULL) closeFn(c);
@@ -137,11 +192,26 @@ static void report(void) {
     for (const char *p = line; *p; ++p) send(0x7000u | (uint8_t)*p);
 }
 
+// The counters at 20 s, then every 30 s the on-screen views and the counters in turn, for the whole session (the lock screen and
+// apps both matter; the log samples the row periodically). Collecting is a short walk on the main queue; sending stays off it.
+static void reportTick(unsigned tick) {
+    if (tick & 1) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            collectViews();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                if (gViewLineReady.load(std::memory_order_acquire)) sendLine(gViewLine);
+            });
+        });
+    } else {
+        report();
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                   ^{reportTick(tick + 1);});
+}
+
 static void reportLater(void) {
-    // 20 s and 90 s after the device exists; the row keeps the later line.
-    for (int64_t seconds : {20, 90})
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                       ^{report();});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                   ^{reportTick(0);});
 }
 
 static void rememberFrame(CGRect in, CGRect out) {
@@ -161,7 +231,10 @@ static void rememberFrame(CGRect in, CGRect out) {
     gFrameLock.store(false, std::memory_order_release);
 }
 
+static std::atomic<void *> gController{nullptr};   // SBSystemApertureViewController lives as long as SpringBoard
+
 static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
+    gController.store((__bridge void *)self, std::memory_order_relaxed);
     const CGRect frame = gFrameOriginal ? ((CGRect (*)(id, SEL, CGRect))gFrameOriginal)(self, cmd, bounds) : CGRect{};
     gFrameCalls.fetch_add(1, std::memory_order_relaxed);
     rememberFrame(bounds, frame);
