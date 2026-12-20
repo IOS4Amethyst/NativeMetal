@@ -40,6 +40,9 @@ namespace nm_v2_sbshape {
 constexpr double kPanelWidthPx = 1220.0, kScale = 3.0;
 // The island (and the status bar's exclusion rectangle): a kIslandPx circle whose top sits kIslandTopPx below the panel edge.
 constexpr double kIslandPx = 90.0, kIslandTopPx = 7.0;
+// The status bar lays the time and battery out either side of the exclusion rectangle; the D94's own island width (125 pt) puts
+// them where its layout was designed to (gpu30 with the 30 pt circle: "time and battery can be moved a bit further out").
+constexpr double kExclusionWidthPx = 375.0;
 struct NMV2Size {double width, height;};
 struct NMV2Insets {double top, left, bottom, right;};
 
@@ -54,7 +57,8 @@ static id holeShape(void) {
     dispatch_once(&once, ^{
         Class shapeClass = NSClassFromString(@"UISDisplaySingleRectShape");
         if (!shapeClass) return;
-        const CGRect hole = CGRectMake((kPanelWidthPx - kIslandPx) / 2.0 / kScale, kIslandTopPx / kScale, kIslandPx / kScale, kIslandPx / kScale);
+        const CGRect hole = CGRectMake((kPanelWidthPx - kExclusionWidthPx) / 2.0 / kScale, kIslandTopPx / kScale, kExclusionWidthPx / kScale,
+                                       kIslandPx / kScale);
         shape = [(id<NMV2RectShape>)[shapeClass alloc] initWithRect:hole];
     });
     return shape;
