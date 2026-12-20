@@ -21,6 +21,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <os/log.h>
+#include <stdio.h>
+#include <mach/mach_time.h>
 
 namespace nm_v2_scanout {
 
@@ -79,33 +81,87 @@ static os_log_t scanoutLog() {
     return l;
 }
 
+// Progress for the UFS log. The accelerator counts and refuses an open of type 0x4147<value>: values below 0x7000 are kept as marks
+// (the last six are printed in the kernel's "ASTEROIDS GPU: user" rows), 0x7ffe starts the "report" line and 0x70<c> appends a
+// character to it. Nothing is opened, so this works whatever state the hand-off is in.
+struct Reporter {
+    mach_port_t service = 0;
+    OpenFn openFn = nullptr;
+    CloseFn closeFn = nullptr;
+    void open(uint32_t value) const {
+        mach_port_t c = 0;
+        if (openFn && service && openFn(service, mach_task_self(), 0x41470000u | (value & 0xffffu), &c) == KERN_SUCCESS && c && closeFn) closeFn(c);
+    }
+    void mark(uint32_t value) const { open(value & 0x6fffu); }
+    void text(const char *line) const {
+        open(0x7ffe);
+        for (const char *p = line; *p && p - line < 63; ++p) open(0x7000u | (uint8_t)*p);
+        // The kernel prints its rows when the marks change, not the text: a mark after the line gets it printed.
+        mark(0x6a10);
+    }
+};
+enum : uint32_t {
+    kMarkStarted = 0x6a01, kMarkOpened = 0x6a02, kMarkProbed = 0x6a03, kMarkMode = 0x6a04, kMarkMapped = 0x6a05,
+    kMarkServing = 0x6a06, kMarkFirstFrame = 0x6a07, kMarkStopped = 0x6a0f,
+};
+
 class Server {
 public:
-    Server(id<MTLDevice> device, Link link) : device_(device), link_(link) {}
+    Server(id<MTLDevice> device, Link link, const Reporter &reporter) : device_(device), link_(link), reporter_(reporter) {}
+    int step = 0;          // where open() stopped: 1 mode, 2 map, 3 scanout import, 4 queue, 5 serving
+    int error = 0;
+    char detail[40] = {};
+    uint64_t frames() const { return frames_; }
+    uint64_t failures() const { return failures_; }
 
     // Reads the display mode, maps the scanout and imports it into the GPU.
     bool open() {
         Mode mode = {};
+        step = 1;
         int status = link_.method(kMethodMode, nullptr, 0, &mode, sizeof mode);
         if (status || mode.version != kVersion || mode.format != kBgrx8888 || !mode.width || !mode.height ||
             mode.stride < mode.width * 4 || mode.bytes < mode.stride * mode.height) {
+            error = status ? status : -1;
+            snprintf(detail, sizeof detail, "v%u f%u %llux%llu", mode.version, mode.format, (unsigned long long)mode.width,
+                     (unsigned long long)mode.height);
             os_log_error(scanoutLog(), "scanout: mode refused rc=0x%x v%u f%u", (unsigned)status, mode.version, mode.format);
             return false;
         }
-        mach_vm_address_t address = 0;
-        mach_vm_size_t length = 0;
-        status = link_.map(link_.conn, kScanoutMemoryType, mach_task_self(), &address, &length, kMapAnywhereInhibitCache);
+        reporter_.mark(kMarkMode);
+        step = 2;
+        // The scanout is mapped once; a retry after a later failure reuses it.
         const size_t page = (size_t)getpagesize();
         const size_t bytes = (size_t)((mode.bytes + page - 1) & ~(uint64_t)(page - 1));
-        if (status || !address || (address & (page - 1)) || length < bytes) {
-            os_log_error(scanoutLog(), "scanout: map failed rc=0x%x len=%llu", (unsigned)status, (unsigned long long)length);
+        if (!scanout_) {
+            mach_vm_address_t address = 0;
+            mach_vm_size_t length = 0;
+            status = link_.map(link_.conn, kScanoutMemoryType, mach_task_self(), &address, &length, kMapAnywhereInhibitCache);
+            if (status || !address || (address & (page - 1)) || length < bytes) {
+                error = status ? status : -1;
+                snprintf(detail, sizeof detail, "a%llx l%llu", (unsigned long long)address, (unsigned long long)length);
+                os_log_error(scanoutLog(), "scanout: map failed rc=0x%x len=%llu", (unsigned)status, (unsigned long long)length);
+                return false;
+            }
+            scanout_ = (void *)(uintptr_t)address;
+        }
+        reporter_.mark(kMarkMapped);
+        width_ = (uint32_t)mode.width; height_ = (uint32_t)mode.height; stride_ = (size_t)mode.stride;
+        step = 3;
+        target_ = [device_ newBufferWithBytesNoCopy:scanout_ length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+        if (!target_) {
+            error = -1;
+            NMV2DeviceState *st = nm_v2_state(device_);
+            char buffer[160] = {};
+            const char *why = st && st->_dev ? nm_v2_fetch_dev_err(st->_dev, buffer, sizeof buffer) : "no state";
+            snprintf(detail, sizeof detail, "%s", why ? why : "?");
+            os_log_error(scanoutLog(), "scanout: GPU import of the scanout failed: %{public}s", why ? why : "?");
             return false;
         }
-        width_ = (uint32_t)mode.width; height_ = (uint32_t)mode.height; stride_ = (size_t)mode.stride;
+        // Only now a queue: a second queue in the render server is not created unless the hand-off can actually serve.
+        step = 4;
         queue_ = [device_ newCommandQueue];
-        target_ = queue_ ? [device_ newBufferWithBytesNoCopy:(void *)(uintptr_t)address length:bytes
-                                                     options:MTLResourceStorageModeShared deallocator:nil] : nil;
-        if (!target_) {os_log_error(scanoutLog(), "scanout: GPU import of the scanout failed"); return false;}
+        if (!queue_) {error = -1; target_ = nil; return false;}
+        step = 5;
         os_log(scanoutLog(), "scanout: serving %ux%u stride %zu", width_, height_, stride_);
         return true;
     }
@@ -120,12 +176,20 @@ public:
             os_log_error(scanoutLog(), "scanout: wait failed rc=0x%x after %llu frames", (unsigned)status, (unsigned long long)frames_);
             return false;
         }
+        const uint64_t began = mach_absolute_time();
         const bool ok = copy(swap);
+        lastTicks_ = mach_absolute_time() - began;
         Complete done = {swap.sequence, ok ? 0u : kIOReturnErrorValue, 0};
         const int completed = link_.method(kMethodCompleteSwap, &done, sizeof done, nullptr, 0);
+        if (ok && !frames_) reporter_.mark(kMarkFirstFrame);
         if (ok) ++frames_; else if (failures_++ < 4) os_log_error(scanoutLog(), "scanout: GPU copy failed (frame %llu)", (unsigned long long)frames_);
         if (completed) {os_log_error(scanoutLog(), "scanout: complete failed rc=0x%x", (unsigned)completed); return false;}
         return true;
+    }
+    uint32_t lastMs() const {
+        mach_timebase_info_data_t base = {};
+        mach_timebase_info(&base);
+        return base.denom ? (uint32_t)(lastTicks_ * base.numer / base.denom / 1000000ull) : 0;
     }
 
 private:
@@ -175,6 +239,9 @@ private:
 
     id<MTLDevice> device_;
     Link link_;
+    Reporter reporter_;
+    void *scanout_ = nullptr;
+    uint64_t lastTicks_ = 0;
     id<MTLCommandQueue> queue_ = nil;
     id<MTLBuffer> target_ = nil;
     uint32_t width_ = 0, height_ = 0;
@@ -189,29 +256,72 @@ static void *run(void *arg) {
     // This thread carries every frame to the screen.
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
-    OpenFn openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
-    CloseFn closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
+    Reporter reporter;
+    reporter.service = start->service;
+    reporter.openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
+    reporter.closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
     Link link;
     link.call = iokit ? reinterpret_cast<StructFn>(dlsym(iokit, "IOConnectCallStructMethod")) : nullptr;
     link.map = iokit ? reinterpret_cast<MapFn>(dlsym(iokit, "IOConnectMapMemory64")) : nullptr;
-    // Let the compositor's own device finish coming up first, as the original plugin does.
+    reporter.mark(kMarkStarted);
+    char line[64];
+    if (!reporter.openFn || !reporter.closeFn || !link.call || !link.map) {
+        reporter.text("NMS iokit missing");
+        delete start;
+        return nullptr;
+    }
+    // Let the compositor's own device finish coming up first, as the original plugin does. The display may still be
+    // getting ready, so a failed setup is tried again (every 5 s, about two minutes).
     sleep(3);
-    kern_return_t rc = KERN_FAILURE;
-    if (!openFn || !closeFn || !link.call || !link.map) {
-        os_log_error(scanoutLog(), "scanout: IOKit entry points missing");
-    } else if ((rc = openFn(start->service, mach_task_self(), kHandoffOpenType, &link.conn)) != KERN_SUCCESS || !link.conn) {
-        os_log_error(scanoutLog(), "scanout: hand-off open refused rc=0x%x", (unsigned)rc);
-        link.conn = 0;
-    } else if (!link.probe()) {
-        os_log_error(scanoutLog(), "scanout: no admitted selector");
-    } else {
+    for (unsigned attempt = 0; attempt < 24; ++attempt) {
+        if (attempt) sleep(5);
+        if (!link.conn) {
+            const kern_return_t rc = reporter.openFn(start->service, mach_task_self(), kHandoffOpenType, &link.conn);
+            if (rc != KERN_SUCCESS || !link.conn) {
+                link.conn = 0;
+                snprintf(line, sizeof line, "NMS a%u open e%x", attempt, (unsigned)rc);
+                reporter.text(line);
+                os_log_error(scanoutLog(), "scanout: hand-off open refused rc=0x%x", (unsigned)rc);
+                continue;
+            }
+            reporter.mark(kMarkOpened);
+            if (!link.probe()) {
+                reporter.text("NMS no admitted selector");
+                os_log_error(scanoutLog(), "scanout: no admitted selector");
+                reporter.closeFn(link.conn);
+                link.conn = 0;
+                continue;
+            }
+            reporter.mark(kMarkProbed);
+        }
         @autoreleasepool {
-            Server server(start->device, link);
-            if (server.open())
-                while (server.serveOne(500)) {}
+            Server server(start->device, link, reporter);
+            if (!server.open()) {
+                snprintf(line, sizeof line, "NMS a%u s%d e%x sel%u %.30s", attempt, server.step, (unsigned)server.error, link.selector,
+                         server.detail);
+                reporter.text(line);
+                continue;
+            }
+            reporter.mark(kMarkServing);
+            snprintf(line, sizeof line, "NMS serving sel%u", link.selector);
+            reporter.text(line);
+            uint64_t reported = 0;
+            while (server.serveOne(500)) {
+                // A progress line now and then: frames, failed copies, the last copy's time.
+                if (server.frames() + server.failures() >= reported + 600) {
+                    reported = server.frames() + server.failures();
+                    snprintf(line, sizeof line, "NMS f%llu x%llu t%ums", (unsigned long long)server.frames(),
+                             (unsigned long long)server.failures(), server.lastMs());
+                    reporter.text(line);
+                }
+            }
+            snprintf(line, sizeof line, "NMS stop f%llu x%llu", (unsigned long long)server.frames(), (unsigned long long)server.failures());
+            reporter.text(line);
+            reporter.mark(kMarkStopped);
+            break;
         }
     }
-    if (link.conn && closeFn) closeFn(link.conn);
+    if (link.conn) reporter.closeFn(link.conn);
     // The device and the service port are kept: the device is process-long in the render server.
     delete start;
     return nullptr;
