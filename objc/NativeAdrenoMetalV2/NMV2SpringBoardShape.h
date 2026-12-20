@@ -202,7 +202,10 @@ static void sendLine(const char *line) {
 
 // The counters at 20 s, then every 30 s the on-screen views and the counters in turn, for the whole session (the lock screen and
 // apps both matter; the log samples the row periodically). Collecting is a short walk on the main queue; sending stays off it.
+static void pinAllCurtains(void);
+
 static void reportTick(unsigned tick) {
+    dispatch_async(dispatch_get_main_queue(), ^{pinAllCurtains();});
     if (tick % 3) {
         const bool names = tick % 3 == 2;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -219,6 +222,8 @@ static void reportTick(unsigned tick) {
 }
 
 static void reportLater(void) {
+    for (int64_t seconds : {1, 5, 12})
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{pinAllCurtains();});
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                    ^{reportTick(0);});
 }
@@ -288,23 +293,21 @@ static bool wanted(void) {
 // itself is untouched): after any change it is put back on the last sensor frame, converted from the controller's view.
 static IMP gCurtainSetFrame = nullptr, gCurtainSetBounds = nullptr, gCurtainSetCenter = nullptr;
 
+// gpu36: "SBN _SBSystemApertureMagiciansCurtainView<UIView" with c0/0: the curtain got its stock frame before this bundle loaded
+// and no setter ran afterwards, so waiting for a setter is not enough. The target is the island circle in window (= screen) points,
+// which needs neither the controller nor a sensor-frame call; curtains are also found by walking every window and pinned directly.
 static void pinCurtain(id view) {
     gCurtainCalls.fetch_add(1, std::memory_order_relaxed);
     static thread_local bool busy = false;
     if (busy || !gCurtainSetFrame) return;
-    const double h = gSensorH.load(std::memory_order_acquire);
-    if (h <= 0) return;
-    const CGRect sensor = CGRectMake(gSensorX.load(std::memory_order_relaxed), gSensorY.load(std::memory_order_relaxed),
-                                     gSensorW.load(std::memory_order_relaxed), h);
-    id controller = (__bridge id)gController.load(std::memory_order_relaxed);
-    if (!controller) return;
     using IdFn = id (*)(id, SEL);
     using RectFn = CGRect (*)(id, SEL);
     using ConvFn = CGRect (*)(id, SEL, CGRect, id);
-    id from = ((IdFn)objc_msgSend)(controller, sel_registerName("view"));
     id parent = ((IdFn)objc_msgSend)(view, sel_registerName("superview"));
-    if (!from || !parent) return;
-    const CGRect target = ((ConvFn)objc_msgSend)(parent, sel_registerName("convertRect:fromView:"), sensor, from);
+    if (!parent || !((IdFn)objc_msgSend)(view, sel_registerName("window"))) return;
+    const CGRect island = CGRectMake((kPanelWidthPx - kIslandPx) / 2.0 / kScale, kIslandTopPx / kScale, kIslandPx / kScale,
+                                     kIslandPx / kScale);
+    const CGRect target = ((ConvFn)objc_msgSend)(parent, sel_registerName("convertRect:fromView:"), island, nil);
     const CGRect now = ((RectFn)objc_msgSend)(view, sel_registerName("frame"));
     auto near = [](double a, double b) {return a - b < 0.5 && b - a < 0.5;};
     if (near(now.origin.x, target.origin.x) && near(now.origin.y, target.origin.y) && near(now.size.width, target.size.width) &&
@@ -314,6 +317,34 @@ static void pinCurtain(id view) {
     ((void (*)(id, SEL, CGRect))gCurtainSetFrame)(view, sel_registerName("setFrame:"), target);
     busy = false;
     gCurtainFixes.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Main queue: every curtain in every window (internal ones too) is pinned; the walk is bounded.
+static void pinAllCurtains(void) {
+    Class windowClass = objc_getClass("UIWindow");
+    Class curtainClass = objc_getClass("_SBSystemApertureMagiciansCurtainView");
+    if (!windowClass || !curtainClass) return;
+    using AllFn = id (*)(id, SEL, BOOL, BOOL);
+    using IdFn = id (*)(id, SEL);
+    id windows = ((AllFn)objc_msgSend)((id)windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO);
+    if (!windows) return;
+    unsigned seen = 0;
+    for (id window in (NSArray *)windows) {
+        id stack[128];
+        unsigned depth = 0;
+        stack[depth++] = window;
+        while (depth && seen < 6000) {
+            id v = stack[--depth];
+            ++seen;
+            if (object_getClass(v) == curtainClass) {
+                pinCurtain(v);
+                continue;
+            }
+            id subs = ((IdFn)objc_msgSend)(v, sel_registerName("subviews"));
+            const NSUInteger count = subs ? [(NSArray *)subs count] : 0;
+            for (NSUInteger i = count; i > 0 && depth < 128; --i) stack[depth++] = [(NSArray *)subs objectAtIndex:i - 1];
+        }
+    }
 }
 
 static void curtainSetFrame(id self, SEL cmd, CGRect r) {((void (*)(id, SEL, CGRect))gCurtainSetFrame)(self, cmd, r); pinCurtain(self);}
