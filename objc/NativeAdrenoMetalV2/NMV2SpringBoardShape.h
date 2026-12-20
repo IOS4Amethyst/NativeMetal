@@ -48,7 +48,7 @@ constexpr double kIslandPx = 90.0, kIslandTopPx = 13.0;   // gpu37: "fixed … l
 constexpr double kExclusionLeftPx = 366.0, kExclusionWidthPx = 525.0;   // gpu32: "a bit further out again": 122..297 pt
 // The status bar centres on the rectangle vertically; 6 px (2 pt) below the island lines its text up with the hole (gpu30 feedback:
 // "could be lowered a little bit").
-constexpr double kExclusionDropPx = 0.0;   // status bar unchanged (top 13 px) after the island moved down 6 px
+constexpr double kExclusionDropPx = 6.0;   // gpu39: "move the status bar down a little bit": top 13 -> 19 px
 struct NMV2Size {double width, height;};
 struct NMV2Insets {double top, left, bottom, right;};
 
