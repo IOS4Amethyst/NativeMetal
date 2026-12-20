@@ -64,6 +64,7 @@ static std::atomic<uint64_t> gFrameCalls{0};
 static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 2 island size, 3 island inset
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
 static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
+static std::atomic<void *> gController{nullptr};   // SBSystemApertureViewController lives as long as SpringBoard
 
 // gpu31: the island was centred where the D94's would be on the lock screen only (top at the hole's middle) while
 // _frameForSensorRegionInBounds: always gave y 2.3 pt ("SBS h31 f20 0,904:23"). The lock screen reads SpringBoard's own display
@@ -230,8 +231,6 @@ static void rememberFrame(CGRect in, CGRect out) {
     }
     gFrameLock.store(false, std::memory_order_release);
 }
-
-static std::atomic<void *> gController{nullptr};   // SBSystemApertureViewController lives as long as SpringBoard
 
 static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
     gController.store((__bridge void *)self, std::memory_order_relaxed);
