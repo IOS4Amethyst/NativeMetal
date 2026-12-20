@@ -64,6 +64,33 @@ static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
 static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
 
+// gpu31: the island was centred where the D94's would be on the lock screen only (top at the hole's middle) while
+// _frameForSensorRegionInBounds: always gave y 2.3 pt ("SBS h31 f20 0,904:23"). The lock screen reads SpringBoard's own display
+// shape (+sb_thisDeviceDisplayShape, cached once, before this bundle loads, which is why the table hook never ran: t0), so that
+// accessor and the table now return the island circle itself, not the status bar's wider rectangle.
+static id islandShape(void) {
+    static id shape = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class shapeClass = NSClassFromString(@"UISDisplaySingleRectShape");
+        if (!shapeClass) return;
+        const CGRect circle = CGRectMake((kPanelWidthPx - kIslandPx) / 2.0 / kScale, kIslandTopPx / kScale, kIslandPx / kScale, kIslandPx / kScale);
+        shape = [(id<NMV2RectShape>)[shapeClass alloc] initWithRect:circle];
+    });
+    return shape;
+}
+
+static IMP gThisDeviceOriginal = nullptr;
+static std::atomic<uint64_t> gThisDeviceCalls{0};
+
+static id thisDeviceShape(id self, SEL cmd) {
+    id original = gThisDeviceOriginal ? ((id (*)(id, SEL))gThisDeviceOriginal)(self, cmd) : nil;
+    gThisDeviceCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!original) return original;
+    id shape = islandShape();
+    return shape ? shape : original;
+}
+
 static id holeShape(void) {
     static id shape = nil;
     static dispatch_once_t once;
@@ -95,7 +122,8 @@ static void report(void) {
     // The kernel keeps 63 characters per process: hooks, frame calls, then per distinct pair the bounds' y and height (whole points)
     // and the frame's y (tenths of a point), e.g. "SBS h31 f40 0,904:23 -41,904:23".
     char line[64];
-    int n = snprintf(line, sizeof line, "SBS h%u f%llu", gInstalled.load(), (unsigned long long)gFrameCalls.load());
+    int n = snprintf(line, sizeof line, "SBS h%u f%llu d%llu t%llu", gInstalled.load(), (unsigned long long)gFrameCalls.load(),
+                     (unsigned long long)gThisDeviceCalls.load(), (unsigned long long)gTableCalls.load());
     const uint32_t used = gFrameUsed.load(std::memory_order_acquire);
     for (uint32_t i = 0; i < used && n > 0 && n < (int)sizeof line; ++i) {
         auto &f = gFrames[i];
@@ -144,7 +172,7 @@ static id tableShape(id self, SEL cmd, long long screenType) {
     id original = gTableOriginal ? ((id (*)(id, SEL, long long))gTableOriginal)(self, cmd, screenType) : nil;
     gTableCalls.fetch_add(1, std::memory_order_relaxed);
     if (!original) return original;
-    id shape = holeShape();
+    id shape = islandShape();
     return shape ? shape : original;
 }
 
@@ -178,6 +206,10 @@ static void installHooks(void) {
         if (Method m = class_getClassMethod(shapeClass, sel_registerName("sb_displayShapeForScreenType:"))) {
             gTableOriginal = method_setImplementation(m, (IMP)tableShape);
             bits |= 1;
+        }
+        if (Method m = class_getClassMethod(shapeClass, sel_registerName("sb_thisDeviceDisplayShape"))) {
+            gThisDeviceOriginal = method_setImplementation(m, (IMP)thisDeviceShape);
+            bits |= 32;
         }
     }
     if (Class screen = objc_getClass("UIScreen")) {
