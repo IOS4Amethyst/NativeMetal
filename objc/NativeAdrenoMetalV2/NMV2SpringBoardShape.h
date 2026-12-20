@@ -49,7 +49,11 @@ constexpr double kExclusionDropPx = 6.0;
 struct NMV2Size {double width, height;};
 struct NMV2Insets {double top, left, bottom, right;};
 
-static IMP gTableOriginal = nullptr, gScreenOriginal = nullptr, gInsetsOriginal = nullptr;
+static IMP gTableOriginal = nullptr, gScreenOriginal = nullptr, gInsetsOriginal = nullptr, gFrameOriginal = nullptr;
+// gpu30: "top half of island is cut off" although _frameForSensorRegionInBounds: should give y = 2.33 pt. The last bounds it was
+// given and the frame it returned (tenths of a point) go into the report, to see where the shift comes from.
+static std::atomic<int32_t> gFrameIn[4], gFrameOut[4];
+static std::atomic<uint64_t> gFrameCalls{0};
 static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 2 island size, 3 island inset
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
 static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
@@ -82,9 +86,11 @@ static void report(void) {
     static OpenFn openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
     static CloseFn closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
     if (!openFn || !closeFn) return;
-    char line[60];
-    snprintf(line, sizeof line, "SBS h%u t%llu s%llu n%llu", gInstalled.load(), (unsigned long long)gTableCalls.load(),
-             (unsigned long long)gScreenCalls.load(), (unsigned long long)gScreenNil.load());
+    char line[160];
+    snprintf(line, sizeof line, "SBS h%u t%llu s%llu n%llu f%llu b%d,%d,%d,%d r%d,%d,%d,%d", gInstalled.load(),
+             (unsigned long long)gTableCalls.load(), (unsigned long long)gScreenCalls.load(), (unsigned long long)gScreenNil.load(),
+             (unsigned long long)gFrameCalls.load(), gFrameIn[0].load(), gFrameIn[1].load(), gFrameIn[2].load(), gFrameIn[3].load(),
+             gFrameOut[0].load(), gFrameOut[1].load(), gFrameOut[2].load(), gFrameOut[3].load());
     auto send = [&](uint32_t v) {
         mach_port_t c = MACH_PORT_NULL;
         if (openFn(service, mach_task_self(), 0x41470000u | v, &c) == KERN_SUCCESS && c != MACH_PORT_NULL) closeFn(c);
@@ -94,7 +100,23 @@ static void report(void) {
 }
 
 static void reportLater(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{report();});
+    // 20 s and 90 s after the device exists; the row keeps the later line.
+    for (int64_t seconds : {20, 90})
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                       ^{report();});
+}
+
+static void storeRect(std::atomic<int32_t> *to, CGRect r) {
+    to[0].store(int32_t(r.origin.x * 10), std::memory_order_relaxed); to[1].store(int32_t(r.origin.y * 10), std::memory_order_relaxed);
+    to[2].store(int32_t(r.size.width * 10), std::memory_order_relaxed); to[3].store(int32_t(r.size.height * 10), std::memory_order_relaxed);
+}
+
+static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
+    const CGRect frame = gFrameOriginal ? ((CGRect (*)(id, SEL, CGRect))gFrameOriginal)(self, cmd, bounds) : CGRectZero;
+    gFrameCalls.fetch_add(1, std::memory_order_relaxed);
+    storeRect(gFrameIn, bounds);
+    storeRect(gFrameOut, frame);
+    return frame;
 }
 
 static id tableShape(id self, SEL cmd, long long screenType) {
@@ -151,6 +173,12 @@ static void installHooks(void) {
         if (Method m = class_getInstanceMethod(metrics, sel_registerName("minimumScreenEdgeInsets"))) {
             gInsetsOriginal = method_setImplementation(m, (IMP)islandInsets);
             bits |= 8;
+        }
+    }
+    if (Class controller = objc_getClass("SBSystemApertureViewController")) {
+        if (Method m = class_getInstanceMethod(controller, sel_registerName("_frameForSensorRegionInBounds:"))) {
+            gFrameOriginal = method_setImplementation(m, (IMP)sensorFrame);
+            bits |= 16;
         }
     }
     gInstalled.store(bits, std::memory_order_release);
