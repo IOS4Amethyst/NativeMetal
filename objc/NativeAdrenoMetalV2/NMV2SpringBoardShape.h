@@ -90,14 +90,14 @@ static void report(void) {
     static OpenFn openFn = iokit ? reinterpret_cast<OpenFn>(dlsym(iokit, "IOServiceOpen")) : nullptr;
     static CloseFn closeFn = iokit ? reinterpret_cast<CloseFn>(dlsym(iokit, "IOServiceClose")) : nullptr;
     if (!openFn || !closeFn) return;
-    char line[320];
-    int n = snprintf(line, sizeof line, "SBS h%u t%llu s%llu n%llu f%llu", gInstalled.load(), (unsigned long long)gTableCalls.load(),
-                     (unsigned long long)gScreenCalls.load(), (unsigned long long)gScreenNil.load(), (unsigned long long)gFrameCalls.load());
+    // The kernel keeps 63 characters per process: hooks, frame calls, then per distinct pair the bounds' y and height (whole points)
+    // and the frame's y (tenths of a point), e.g. "SBS h31 f40 0,904:23 -41,904:23".
+    char line[64];
+    int n = snprintf(line, sizeof line, "SBS h%u f%llu", gInstalled.load(), (unsigned long long)gFrameCalls.load());
     const uint32_t used = gFrameUsed.load(std::memory_order_acquire);
     for (uint32_t i = 0; i < used && n > 0 && n < (int)sizeof line; ++i) {
         auto &f = gFrames[i];
-        n += snprintf(line + n, sizeof line - n, " b%d,%d,%d,%d>%d,%d,%d,%d", f[0].load(), f[1].load(), f[2].load(), f[3].load(),
-                      f[4].load(), f[5].load(), f[6].load(), f[7].load());
+        n += snprintf(line + n, sizeof line - n, " %d,%d:%d", f[1].load() / 10, f[3].load() / 10, f[5].load());
     }
     auto send = [&](uint32_t v) {
         mach_port_t c = MACH_PORT_NULL;
