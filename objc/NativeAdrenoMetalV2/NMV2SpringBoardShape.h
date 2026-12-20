@@ -65,6 +65,8 @@ static std::atomic<uint32_t> gInstalled{0};           // bit 0 table, 1 screen, 
 static std::atomic<uint64_t> gTableCalls{0}, gScreenCalls{0}, gScreenNil{0};
 static std::atomic<mach_port_t> gService{MACH_PORT_NULL};
 static std::atomic<void *> gController{nullptr};   // SBSystemApertureViewController lives as long as SpringBoard
+static std::atomic<uint64_t> gCurtainFixes{0};
+static std::atomic<double> gSensorX{0}, gSensorY{0}, gSensorW{0}, gSensorH{0};
 
 // gpu31: the island was centred where the D94's would be on the lock screen only (top at the hole's middle) while
 // _frameForSensorRegionInBounds: always gave y 2.3 pt ("SBS h31 f20 0,904:23"). The lock screen reads SpringBoard's own display
@@ -147,8 +149,8 @@ static void collectViews(void) {    // main queue
             const char *end = strstr(name, "View");
             const char tag = end && end > name ? end[-1] : name[strlen(name) - 1];
             if (r.size.width >= 1 && r.size.height >= 1 && n > 0 && n < (int)sizeof line - 1) {
-                n += snprintf(line + n, sizeof line - n, " %c%d,%d,%d,%d", tag, (int)r.origin.x, (int)r.origin.y, (int)r.size.width,
-                              (int)r.size.height);
+                n += snprintf(line + n, sizeof line - n, " %c%d,%d,%d,%d/%d,%d", tag, (int)r.origin.x, (int)r.origin.y, (int)r.size.width,
+                              (int)r.size.height, (int)b.size.width, (int)b.size.height);
                 ++found;
             }
         }
@@ -166,8 +168,8 @@ static void report(void) {
     // The kernel keeps 63 characters per process: hooks, frame calls, then per distinct pair the bounds' y and height (whole points)
     // and the frame's y (tenths of a point), e.g. "SBS h31 f40 0,904:23 -41,904:23".
     char line[64];
-    int n = snprintf(line, sizeof line, "SBS h%u f%llu d%llu t%llu", gInstalled.load(), (unsigned long long)gFrameCalls.load(),
-                     (unsigned long long)gThisDeviceCalls.load(), (unsigned long long)gTableCalls.load());
+    int n = snprintf(line, sizeof line, "SBS h%u f%llu d%llu c%llu", gInstalled.load(), (unsigned long long)gFrameCalls.load(),
+                     (unsigned long long)gThisDeviceCalls.load(), (unsigned long long)gCurtainFixes.load());
     const uint32_t used = gFrameUsed.load(std::memory_order_acquire);
     for (uint32_t i = 0; i < used && n > 0 && n < (int)sizeof line; ++i) {
         auto &f = gFrames[i];
@@ -237,6 +239,10 @@ static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
     const CGRect frame = gFrameOriginal ? ((CGRect (*)(id, SEL, CGRect))gFrameOriginal)(self, cmd, bounds) : CGRect{};
     gFrameCalls.fetch_add(1, std::memory_order_relaxed);
     rememberFrame(bounds, frame);
+    gSensorX.store(frame.origin.x, std::memory_order_relaxed);
+    gSensorY.store(frame.origin.y, std::memory_order_relaxed);
+    gSensorW.store(frame.size.width, std::memory_order_relaxed);
+    gSensorH.store(frame.size.height, std::memory_order_release);
     return frame;
 }
 
@@ -268,6 +274,53 @@ static NMV2Insets islandInsets(id self, SEL cmd) {
 static bool wanted(void) {
     const char *env = getenv("NM_V2_SB_SHAPE");
     return !(env && env[0] == '0') && objc_getClass("UIScreen");
+}
+
+// gpu34: "SBV n156,13,94,36 r188,2,30,29": the island container sits on the hole, but _SBSystemApertureMagiciansCurtainView (the
+// black curtain SpringBoard keeps under the sensor) is 94 x 36 pt at y 13, the pill in the photos. viewWillLayoutSubviews sets it
+// to the (hooked) sensor frame, so something else resizes it later. Its frame setters are overridden on that class only (UIView
+// itself is untouched): after any change it is put back on the last sensor frame, converted from the controller's view.
+static IMP gCurtainSetFrame = nullptr, gCurtainSetBounds = nullptr, gCurtainSetCenter = nullptr;
+
+static void pinCurtain(id view) {
+    static thread_local bool busy = false;
+    if (busy || !gCurtainSetFrame) return;
+    const double h = gSensorH.load(std::memory_order_acquire);
+    if (h <= 0) return;
+    const CGRect sensor = CGRectMake(gSensorX.load(std::memory_order_relaxed), gSensorY.load(std::memory_order_relaxed),
+                                     gSensorW.load(std::memory_order_relaxed), h);
+    id controller = (__bridge id)gController.load(std::memory_order_relaxed);
+    if (!controller) return;
+    using IdFn = id (*)(id, SEL);
+    using RectFn = CGRect (*)(id, SEL);
+    using ConvFn = CGRect (*)(id, SEL, CGRect, id);
+    id from = ((IdFn)objc_msgSend)(controller, sel_registerName("view"));
+    id parent = ((IdFn)objc_msgSend)(view, sel_registerName("superview"));
+    if (!from || !parent) return;
+    const CGRect target = ((ConvFn)objc_msgSend)(parent, sel_registerName("convertRect:fromView:"), sensor, from);
+    const CGRect now = ((RectFn)objc_msgSend)(view, sel_registerName("frame"));
+    auto near = [](double a, double b) {return a - b < 0.5 && b - a < 0.5;};
+    if (near(now.origin.x, target.origin.x) && near(now.origin.y, target.origin.y) && near(now.size.width, target.size.width) &&
+        near(now.size.height, target.size.height))
+        return;
+    busy = true;
+    ((void (*)(id, SEL, CGRect))gCurtainSetFrame)(view, sel_registerName("setFrame:"), target);
+    busy = false;
+    gCurtainFixes.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void curtainSetFrame(id self, SEL cmd, CGRect r) {((void (*)(id, SEL, CGRect))gCurtainSetFrame)(self, cmd, r); pinCurtain(self);}
+static void curtainSetBounds(id self, SEL cmd, CGRect r) {((void (*)(id, SEL, CGRect))gCurtainSetBounds)(self, cmd, r); pinCurtain(self);}
+static void curtainSetCenter(id self, SEL cmd, CGPoint p) {((void (*)(id, SEL, CGPoint))gCurtainSetCenter)(self, cmd, p); pinCurtain(self);}
+
+// Override on cls only: add the method if cls inherits it, else swap cls's own implementation. Returns the one to call through.
+static IMP overrideOn(Class cls, const char *name, IMP imp) {
+    SEL sel = sel_registerName(name);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return nullptr;
+    IMP inherited = method_getImplementation(m);
+    if (class_addMethod(cls, sel, imp, method_getTypeEncoding(m))) return inherited;
+    return method_setImplementation(m, imp);
 }
 
 static void installHooks(void) {
@@ -305,6 +358,12 @@ static void installHooks(void) {
             gFrameOriginal = method_setImplementation(m, (IMP)sensorFrame);
             bits |= 16;
         }
+    }
+    if (Class curtainClass = objc_getClass("_SBSystemApertureMagiciansCurtainView")) {
+        gCurtainSetFrame = overrideOn(curtainClass, "setFrame:", (IMP)curtainSetFrame);
+        gCurtainSetBounds = overrideOn(curtainClass, "setBounds:", (IMP)curtainSetBounds);
+        gCurtainSetCenter = overrideOn(curtainClass, "setCenter:", (IMP)curtainSetCenter);
+        if (gCurtainSetFrame && gCurtainSetBounds && gCurtainSetCenter) bits |= 64;
     }
     gInstalled.store(bits, std::memory_order_release);
 }
