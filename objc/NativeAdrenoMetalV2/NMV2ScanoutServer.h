@@ -12,7 +12,13 @@
 // and blit only: the kernel's CPU path copies the pixels unchanged, alpha included, so a blit matches it.
 // Calls reach the kernel through the accelerator tunnel ({'NTNL', 0x7000 + method, payload} on any selector the
 // sandbox admitted), which is what the original sandbox profiles allow for the render server.
+//
+// The scanout's pitch (4880 on amethyst) is not a multiple of 64, which the A2D engine needs, so the plain blit falls
+// back to the command processor (~1 GB/s, 13.6 ms measured). Boot argument nmsf=1 copies in A2D strips instead, see
+// NMV2ScanoutStrips.h. Off by default; it first has to copy a test picture correctly between two private buffers, and
+// any refusal or GPU error returns to the plain blit for good. The "NMS" lines name the copy in use.
 #pragma once
+#include "NMV2ScanoutStrips.h"
 #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -23,6 +29,7 @@
 #include <os/log.h>
 #include <stdio.h>
 #include <mach/mach_time.h>
+#include <sys/sysctl.h>
 
 namespace nm_v2_scanout {
 
@@ -163,8 +170,9 @@ public:
         step = 4;
         queue_ = [device_ newCommandQueue];
         if (!queue_) {error = -1; target_ = nil; return false;}
+        prepareStrips();
         step = 5;
-        os_log(scanoutLog(), "scanout: serving %ux%u stride %zu", width_, height_, stride_);
+        os_log(scanoutLog(), "scanout: serving %ux%u stride %zu copy %{public}s", width_, height_, stride_, copyName_);
         return true;
     }
 
@@ -188,13 +196,143 @@ public:
         if (completed) {os_log_error(scanoutLog(), "scanout: complete failed rc=0x%x", (unsigned)completed); return false;}
         return true;
     }
-    uint32_t lastMs() const {
-        mach_timebase_info_data_t base = {};
-        mach_timebase_info(&base);
-        return base.denom ? (uint32_t)(lastTicks_ * base.numer / base.denom / 1000000ull) : 0;
-    }
+    uint32_t lastUs() const { return ticksToUs(lastTicks_); }
+    // The copy in use: "a2d", or "cp:" and the reason (off, noarg, plan<n>, mem, view, gpu, bad<row>, swap<n>, fail).
+    const char *copyName() const { return copyName_; }
+    // The self-check's times for one frame, 0 when it did not run.
+    uint32_t checkStripsUs() const { return checkStripsUs_; }
+    uint32_t checkPlainUs() const { return checkPlainUs_; }
 
 private:
+    static uint32_t ticksToUs(uint64_t ticks) {
+        mach_timebase_info_data_t base = {};
+        mach_timebase_info(&base);
+        return base.denom ? (uint32_t)(ticks * base.numer / base.denom / 1000ull) : 0;
+    }
+
+    void usePlain(const char *why, uint32_t value = ~0u) {
+        strips_ = false;
+        for (id<MTLTexture> __strong &view : views_) view = nil;
+        if (value == ~0u) snprintf(copyName_, sizeof copyName_, "cp:%s", why);
+        else snprintf(copyName_, sizeof copyName_, "cp:%s%u", why, value);
+    }
+
+    // NM_V2_SCANOUT_A2D=0/1 wins over the boot argument nmsf=1. Null when switched on, otherwise why not.
+    static const char *stripsRefused() {
+        const char *env = getenv("NM_V2_SCANOUT_A2D");
+        if (env && (env[0] == '0' || env[0] == '1')) return env[0] == '1' ? nullptr : "off";
+        char args[2048] = {};
+        size_t size = sizeof args - 1;
+        if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return "noarg";
+        return nm_v2_bootarg_token(args, "nmsf=1") ? nullptr : "off";
+    }
+
+    // One texture per strip over the target; a strip's base and pitch are multiples of 64, so these are plain views.
+    bool makeViews(id<MTLBuffer> target, const StripPlan &plan, id<MTLTexture> __strong *views) {
+        for (uint32_t k = 0; k < plan.count; ++k) {
+            const StripPlan::Strip &s = plan.strips[k];
+            MTLTextureDescriptor *d = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:plan.pixelBytes == 16 ? MTLPixelFormatRGBA32Uint : MTLPixelFormatR32Uint
+                                             width:s.x + plan.width height:s.rows mipmapped:NO];
+            d.storageMode = MTLStorageModeShared;
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            views[k] = [target newTextureWithDescriptor:d offset:(NSUInteger)s.dstOffset bytesPerRow:(NSUInteger)plan.dstPitch];
+            if (!views[k]) return false;
+        }
+        return true;
+    }
+
+    static void encodeStrips(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> source, const StripPlan &plan,
+                             id<MTLTexture> __strong *views) {
+        for (uint32_t k = 0; k < plan.count; ++k) {
+            const StripPlan::Strip &s = plan.strips[k];
+            [blit copyFromBuffer:source sourceOffset:(NSUInteger)s.srcOffset sourceBytesPerRow:(NSUInteger)plan.srcPitch
+                sourceBytesPerImage:(NSUInteger)(plan.srcPitch * s.rows) sourceSize:MTLSizeMake(plan.width, s.rows, 1)
+                          toTexture:views[k] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(s.x, 0, 0)];
+        }
+    }
+
+    // Encodes with `encode`, waits for the GPU, and reports success.
+    template <typename Encode> bool submit(Encode encode) {
+        id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+        id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
+        if (!blit) return false;
+        encode(blit);
+        [blit endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        return commands.status == MTLCommandBufferStatusCompleted;
+    }
+
+    // Decides once whether frames are copied in strips. Nothing here touches the scanout except making the views.
+    void prepareStrips() {
+        const char *refused = stripsRefused();
+        if (refused) return usePlain(refused);
+        const uint64_t row = (uint64_t)width_ * 4, bytes = [target_ length];
+        const uint64_t srcStride = (row + 63) & ~63ull;  // the compositor's surfaces; copy() plans again if one differs
+        const StripError error = planStrips(row, height_, srcStride, srcStride * height_, stride_, bytes, plan_);
+        if (error != StripError::None) return usePlain("plan", (uint32_t)error);
+        @autoreleasepool {
+            // Two buffers of a frame each (about 28 MB), released on return.
+            id<MTLBuffer> source = [device_ newBufferWithLength:(NSUInteger)(srcStride * height_) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> target = [device_ newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModeShared];
+            if (!source || !target || ![source contents] || ![target contents]) return usePlain("mem");
+            fillPattern([source contents], srcStride * height_);
+            memset([target contents], kGuardByte, (size_t)bytes);
+            id<MTLTexture> views[StripPlan::kMaxStrips] = {};
+            if (!makeViews(target, plan_, views)) return usePlain("view");
+            // Twice each: the first run pays for page mapping and clocks, the second is the time reported.
+            id<MTLTexture> __strong *checkViews = views;
+            for (int i = 0; i < 2; ++i) {
+                const uint64_t began = mach_absolute_time();
+                if (!submit([&](id<MTLBlitCommandEncoder> blit) { encodeStrips(blit, source, plan_, checkViews); })) return usePlain("gpu");
+                checkStripsUs_ = ticksToUs(mach_absolute_time() - began);
+            }
+            const uint32_t wrong = checkPattern([target contents], bytes, stride_, srcStride, row, height_);
+            if (wrong) return usePlain("bad", wrong);
+            for (int i = 0; i < 2; ++i) {
+                const uint64_t began = mach_absolute_time();
+                if (!submit([&](id<MTLBlitCommandEncoder> blit) {
+                        encodePlain(blit, source, (size_t)srcStride, target, width_, height_);
+                    })) break;
+                checkPlainUs_ = ticksToUs(mach_absolute_time() - began);
+            }
+        }
+        if (!makeViews(target_, plan_, views_)) return usePlain("view");
+        planStride_ = srcStride;
+        planBytes_ = srcStride * height_;
+        strips_ = true;
+        snprintf(copyName_, sizeof copyName_, "a2d");
+    }
+
+    // The copy without strips: whole frame at equal pitch, a texture blit otherwise, single rows as the last resort.
+    void encodePlain(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> source, size_t stride, id<MTLBuffer> target, uint32_t width,
+                     uint32_t height) {
+        const size_t row = (size_t)width * 4;
+        if (stride == stride_) {
+            // Equal pitch: one contiguous run.
+            [blit copyFromBuffer:source sourceOffset:0 toBuffer:target destinationOffset:0 size:stride * (height - 1) + row];
+            return;
+        }
+        id<MTLTexture> texture = nil;
+        if (!(stride % [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm])) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:width height:height mipmapped:NO];
+            d.storageMode = MTLStorageModeShared;
+            d.usage = MTLTextureUsageShaderRead;
+            texture = [source newTextureWithDescriptor:d offset:0 bytesPerRow:stride];
+        }
+        if (texture) {
+            // A linear texture over the surface pages reads its pitch and writes the scanout's.
+            [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(width, height, 1) toBuffer:target destinationOffset:0
+              destinationBytesPerRow:stride_ destinationBytesPerImage:stride_ * height];
+        } else {
+            for (uint32_t y = 0; y < height; ++y)
+                [blit copyFromBuffer:source sourceOffset:y * stride toBuffer:target destinationOffset:y * stride_ size:row];
+        }
+    }
+
     bool copy(const Swap &swap) {
         const size_t page = (size_t)getpagesize(), row = (size_t)swap.width * 4;
         if (swap.format != kBgrx8888 || !swap.address || (swap.address & (page - 1)) || swap.width != width_ ||
@@ -204,37 +342,31 @@ private:
             const size_t bytes = (size_t)((swap.bytes + page - 1) & ~(uint64_t)(page - 1));
             id<MTLBuffer> source = sourceFor(swap.reserved, swap.address, bytes);
             if (!source) return false;
-            id<MTLCommandBuffer> commands = [queue_ commandBuffer];
-            id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
-            if (!blit) return false;
             const size_t stride = (size_t)swap.stride;
-            if (stride == stride_) {
-                // Equal pitch: one contiguous run.
-                [blit copyFromBuffer:source sourceOffset:0 toBuffer:target_ destinationOffset:0 size:stride * (swap.height - 1) + row];
-            } else {
-                id<MTLTexture> texture = nil;
-                if (!(stride % [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm])) {
-                    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                                 width:swap.width height:swap.height mipmapped:NO];
-                    d.storageMode = MTLStorageModeShared;
-                    d.usage = MTLTextureUsageShaderRead;
-                    texture = [source newTextureWithDescriptor:d offset:0 bytesPerRow:stride];
+            if (strips_ && stride != stride_) {
+                if (stride != planStride_ || bytes < planBytes_) {
+                    // Another source pitch or a shorter mapping: only the source side of the plan changes, the views stay.
+                    const StripError error = planStrips(row, height_, stride, bytes, stride_, [target_ length], plan_);
+                    if (error == StripError::None) {planStride_ = stride; planBytes_ = bytes;}
+                    else fallBack("swap", (uint32_t)error);
                 }
-                if (texture) {
-                    // A linear texture over the surface pages reads its pitch and writes the scanout's.
-                    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(swap.width, swap.height, 1) toBuffer:target_ destinationOffset:0
-                      destinationBytesPerRow:stride_ destinationBytesPerImage:stride_ * swap.height];
-                } else {
-                    for (uint32_t y = 0; y < swap.height; ++y)
-                        [blit copyFromBuffer:source sourceOffset:y * stride toBuffer:target_ destinationOffset:y * stride_ size:row];
+                if (strips_) {
+                    if (submit([&](id<MTLBlitCommandEncoder> blit) { encodeStrips(blit, source, plan_, views_); })) return true;
+                    fallBack("fail");
                 }
             }
-            [blit endEncoding];
-            [commands commit];
-            [commands waitUntilCompleted];
-            return commands.status == MTLCommandBufferStatusCompleted;
+            // Also redoes a frame whose strips failed.
+            return submit([&](id<MTLBlitCommandEncoder> blit) { encodePlain(blit, source, stride, target_, swap.width, swap.height); });
         }
+    }
+
+    // While serving: back to the plain blit for good, and say so at once.
+    void fallBack(const char *why, uint32_t value = ~0u) {
+        usePlain(why, value);
+        char line[64];
+        snprintf(line, sizeof line, "NMS f%llu now %s", (unsigned long long)frames_, copyName_);
+        reporter_.text(line);
+        os_log_error(scanoutLog(), "scanout: strips stopped, %{public}s", copyName_);
     }
 
     // The kernel keeps each compositor surface's mapping under an id (Swap.reserved, 0: this frame only) and keeps more of them (6) than
@@ -269,6 +401,12 @@ private:
     uint32_t width_ = 0, height_ = 0;
     size_t stride_ = 0;
     uint64_t frames_ = 0, failures_ = 0;
+    bool strips_ = false;
+    StripPlan plan_;
+    uint64_t planStride_ = 0, planBytes_ = 0;  // the source pitch plan_ is for, and a source length it is known to fit
+    id<MTLTexture> views_[StripPlan::kMaxStrips] = {};
+    uint32_t checkStripsUs_ = 0, checkPlainUs_ = 0;
+    char copyName_[20] = "cp";
 };
 
 struct Start { id<MTLDevice> device; mach_port_t service; };
@@ -325,15 +463,17 @@ static void *run(void *arg) {
                 continue;
             }
             reporter.mark(kMarkServing);
-            snprintf(line, sizeof line, "NMS serving sel%u", link.selector);
+            // The copy in use and the self-check's times for one frame, strips/plain.
+            snprintf(line, sizeof line, "NMS serving sel%u %s chk%u/%uus", link.selector, server.copyName(), server.checkStripsUs(),
+                     server.checkPlainUs());
             reporter.text(line);
             uint64_t reported = 0;
             while (server.serveOne(500)) {
                 // A progress line now and then: frames, failed copies, the last copy's time.
                 if (server.frames() + server.failures() >= reported + 600) {
                     reported = server.frames() + server.failures();
-                    snprintf(line, sizeof line, "NMS f%llu x%llu t%ums", (unsigned long long)server.frames(),
-                             (unsigned long long)server.failures(), server.lastMs());
+                    snprintf(line, sizeof line, "NMS f%llu x%llu t%uus %s", (unsigned long long)server.frames(),
+                             (unsigned long long)server.failures(), server.lastUs(), server.copyName());
                     reporter.text(line);
                 }
             }

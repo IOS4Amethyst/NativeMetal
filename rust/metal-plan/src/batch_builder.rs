@@ -12302,6 +12302,51 @@ mod occlusion_query_tests {
         (cmds, relocs)
     }
 
+    /// The iOS scanout copy (`NMV2ScanoutStrips.h`): four interleaved strips of one buffer, each its own linear view.
+    /// Neighbouring strips share 64-byte units, so every strip needs a flush + invalidate barrier before the next.
+    #[test]
+    fn scanout_strip_views_are_ordered_by_blit_barriers() {
+        const DST_BYTES: u64 = 13_238_272;
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let src = reg_buf(&mut reg, 1, 5120 * 2712);
+        let dst = reg_buf(&mut reg, 100, DST_BYTES);
+        let mut plan = CommandPlan::new(10, BackendKind::XnuAdreno, 0, batch_flags::RELEASE_NO_SAMPLING);
+        for k in 0..4u32 {
+            let offset = 4864 * u64::from(k);
+            let mut desc = reg.get_any(dst).unwrap().descriptor;
+            desc.token.id = 200 + u64::from(k);
+            desc.token.kind = ResourceKind::Texture2D as u16;
+            desc.gpu_addr.va += offset;
+            desc.gpu_addr.size_bytes = DST_BYTES - offset;
+            desc.gpu_addr.align_bytes = 64;
+            desc.pixel_format = PixelFormat::Rgba32Uint as u16;
+            (desc.width, desc.height, desc.stride_bytes) = (305 + k, 678, 19520);
+            // The range nm_v2_resource_create_view records for a view shorter than its buffer.
+            let range = (offset != 0).then_some(crate::HeapSubRange { heap_token: dst, offset, size: DST_BYTES - offset });
+            let view = reg.register_resource(desc, Some(dst), range).unwrap();
+            plan.blit_copy_buffer_to_texture(src, 5120 * u64::from(k), 20480, view, 0, 305 + k, 678, 19520, k, 0, 305, 678)
+                .unwrap();
+        }
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let copies: Vec<usize> = (0..cmds.len())
+            .filter(|&i| cmds[i].opcode == CommandOpcode::BlitCopyBufferToTexture as u16)
+            .collect();
+        assert_eq!(copies.len(), 4);
+        let needed = command_flags::REQUIRES_CACHE_FLUSH | command_flags::REQUIRES_CACHE_INVALIDATE;
+        for pair in copies.windows(2) {
+            assert!(
+                cmds[pair[0] + 1..pair[1]].iter().any(|c| c.opcode == CommandOpcode::Barrier as u16
+                    && c.flags & needed == needed
+                    && c.inline_args[0] == u64::from(stage_mask::BLIT)
+                    && c.inline_args[1] == u64::from(stage_mask::BLIT)),
+                "no barrier between strips: {:?}",
+                &cmds[pair[0]..=pair[1]]
+            );
+        }
+    }
+
     #[test]
     fn oq_zero_overhead_when_visibility_buffer_absent() {
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());

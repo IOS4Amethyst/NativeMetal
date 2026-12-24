@@ -3968,6 +3968,104 @@ void test_ycbcr422_blit_copies_are_raw_16bit() {
     printf("PASS: GBGR422/BGRG422 buffer<->texture and texture copies emit as raw 16-bit A2D/M2M copies\n");
 }
 
+// The four strips of the iOS scanout copy (objc/NativeAdrenoMetalV2/NMV2ScanoutStrips.h): 1220x2712 BGRX from a 5120-byte
+// pitch into a 4880-byte pitch, which no single A2D blit can step through. Neighbouring strips share 64-byte units, so
+// each has to be cleaned out of the colour cache and the cache invalidated before the next one starts.
+void test_scanout_strips_a2d() {
+    const uint64_t as_gen = 7, src_va = 0x0000000140000000ULL, dst_va = 0x0000000150000000ULL;
+    const uint64_t dst_bytes = 13238272ULL;
+    for (const uint32_t chip : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID, NM_ADRENO810_CHIP_ID}) {
+        std::vector<NmResourceDescriptor> ress{make_res(1, NM_RES_BUFFER, src_va, 5120ULL * 2712ULL, as_gen)};
+        std::vector<NmCommandRecord> cmds;
+        std::vector<uint8_t> payload(4u * sizeof(NmBufferTextureCopyPayload));
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint64_t off = 4864ULL * k;
+            ress.push_back(make_res(2u + k, NM_RES_TEXTURE_2D, dst_va + off, dst_bytes - off, as_gen,
+                                    NM_FMT_RGBA32_UINT, 305u + k, 678u, 19520u));
+            ress.back().gpu_addr.align_bytes = 64u;
+            if (k) {
+                NmCommandRecord b{};
+                b.opcode = NM_CMD_BARRIER;
+                b.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                          NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+                b.inline_args[0] = b.inline_args[1] = NM_STAGE_BLIT;
+                b.inline_args[2] = 1u;
+                cmds.push_back(b);
+            }
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = src_va + 5120ULL * k;
+            cp.tex_va = dst_va + off;
+            cp.tex_size_bytes = dst_bytes - off;
+            cp.buf_bytes_per_row = 20480u;
+            cp.tex_bytes_per_row = 19520u;
+            cp.tex_width = 305u + k;
+            cp.tex_height = 678u;
+            cp.origin_x = k;
+            cp.copy_width = 305u;
+            cp.copy_height = 678u;
+            cp.pixel_format = NM_FMT_RGBA32_UINT;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::memcpy(payload.data() + k * sizeof(cp), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.payload_offset = k * static_cast<uint32_t>(sizeof(cp));
+            c.payload_bytes = sizeof(cp);
+            cmds.push_back(c);
+        }
+        const auto batch = build_batch(as_gen, cmds, ress, {}, {}, payload);
+        NmPm4EmitConfig cfg{65536u, 256u, 1024u, 128u, chip, NM_PM4_EMIT_FLAG_NO_RELOC_TABLES};
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        assert(res.segment_count == 1u);
+        const std::vector<uint32_t> words(res.words, res.words + res.word_count);
+        nm_pm4_a740_result_free(&res);
+
+        // Walk the packets: `gaps[n]` is what follows blit n, up to the next blit or the end.
+        struct Gap { bool clean = false, invalidate_after_clean = false, idle_after = false; };
+        std::vector<Gap> gaps;
+        std::vector<uint32_t> upto;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t hdr = words[i], type = hdr >> 28u;
+            assert(type == 4u || type == 7u);
+            const uint32_t cnt = type == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+            if (type == 7u) {
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                assert(op != CP_MEMCPY && op != CP_MEM_TO_MEM);
+                if (op == CP_BLIT) {
+                    const uint32_t k = static_cast<uint32_t>(gaps.size());
+                    assert(k < 4u);
+                    upto.assign(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(i));
+                    auto reg = [&](uint32_t r) { uint32_t v = 0; assert(last_reg_value(upto, r, &v)); return v; };
+                    const uint64_t to = dst_va + 4864ULL * k;
+                    assert(reg(REG_A6XX_RB_A2D_DEST_BUFFER_BASE) == static_cast<uint32_t>(to));
+                    assert(reg(REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u) == static_cast<uint32_t>(to >> 32u));
+                    assert(reg(REG_A6XX_RB_A2D_DEST_BUFFER_PITCH) == 19520u / 64u);
+                    assert(((reg(REG_A6XX_RB_A2D_DEST_BUFFER_INFO) & A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK) >>
+                            A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT) == FMT6_32_32_32_32_UINT);
+                    gaps.emplace_back();
+                } else if (!gaps.empty()) {
+                    Gap &g = gaps.back();
+                    if (op == CP_EVENT_WRITE7) {
+                        const uint32_t ev = words[i + 1u] & 0xFFu;
+                        if (ev == CCU_CLEAN_COLOR) { g.clean = true; g.idle_after = false; }
+                        if (ev == CCU_INVALIDATE_COLOR && g.clean) { g.invalidate_after_clean = true; g.idle_after = false; }
+                    } else if (op == CP_WAIT_FOR_IDLE && g.clean) {
+                        g.idle_after = true;
+                    }
+                }
+            }
+            i += 1u + cnt;
+        }
+        assert(gaps.size() == 4u);
+        for (uint32_t k = 0; k < 4u; ++k) {
+            assert(gaps[k].clean && gaps[k].idle_after);
+            assert(k == 3u || gaps[k].invalidate_after_clean);
+        }
+    }
+    printf("PASS: scanout strips emit as four ordered 64B-aligned A2D blits on A740/A750/A810\n");
+}
+
 void test_240_silicon_audit_regressions() {
     const uint64_t as_gen = 99;
 
@@ -16053,6 +16151,7 @@ int main(int argc, char **argv) {
     test_phase3_layer5_msaa4x_resolve_and_16_viewports(rd_msaa_vp16);
     test_phase3_layer6_and_layer7_indirect_swizzle_mipgen_events_mrt4(rd_layer67);
     test_phase3_layer8a_desktop_formats_and_237_regressions(rd_layer8a);
+    test_scanout_strips_a2d();
     test_240_silicon_audit_regressions();
     test_ycbcr422_blit_copies_are_raw_16bit();
     test_phase5a_gmem_pass_fusion_and_negatives(rd_fusion);
