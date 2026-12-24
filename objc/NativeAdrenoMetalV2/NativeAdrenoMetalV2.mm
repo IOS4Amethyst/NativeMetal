@@ -38028,6 +38028,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsTextureSwizzle { return YES; }
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
+// Stays YES: QuartzCore raises CAMetalLayerInvalid ("unsupported extended range format") on NO when an app gives a layer one of
+// these formats, and on YES turns its own two-plane 550 target into 552. nm_v2_map_mtl_pixel_format holds the stand-ins.
 - (BOOL)supportsExtendedXR10Formats { return YES; }
 - (BOOL)supportsExtendedYUVFormats { return YES; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }

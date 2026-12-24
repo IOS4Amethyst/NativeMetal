@@ -12776,6 +12776,12 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
+        // Apple's extended range formats, which the Adreno has no equal for. iOS apps ask for them without looking at
+        // supportsExtendedXR10Formats (Weather's CAMetalLayer), and a nil texture crashes them. The stand-ins keep Apple's
+        // bytes per pixel, so an IOSurface's row pitch still fits. The bits differ from Apple's: right for what this driver
+        // both writes and reads, wrong for a surface the CPU filled. 554/555 clamp to 0..1 and 553/555 store linear values.
+        552 | 553 => PixelFormat::Rgba16Float as u16,   // MTLPixelFormatBGRA10_XR(_sRGB), 8 bytes
+        554 | 555 => PixelFormat::Bgr10A2Unorm as u16,  // MTLPixelFormatBGR10_XR(_sRGB), 4 bytes
         _ => PixelFormat::None as u16,
     }
 }
@@ -14509,6 +14515,14 @@ mod tests {
     #[test]
     fn bgr10a2_unorm_texture_alloc_and_format_map() {
         assert_eq!(nm_v2_map_mtl_pixel_format(94), PixelFormat::Bgr10A2Unorm as u16);
+        for (mtl, bytes) in [(552u64, 8u32), (553, 8), (554, 4), (555, 4)] {
+            let (mut bw, mut bh, mut bpb) = (0u32, 0u32, 0u32);
+            let fmt = nm_v2_map_mtl_pixel_format(mtl);
+            assert_eq!(nm_v2_format_block_info(fmt, &mut bw, &mut bh, &mut bpb), 1, "XR10 format {mtl}");
+            assert_eq!((bw, bh, bpb), (1, 1, bytes), "XR10 format {mtl}");
+        }
+        assert_eq!(nm_v2_map_mtl_pixel_format(551), PixelFormat::None as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(556), PixelFormat::None as u16);
         let mut dev: *mut NmV2Device = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
         let mut tex = NmV2ResourceInfo::default();
