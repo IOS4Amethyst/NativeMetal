@@ -40625,6 +40625,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_iosurface = iosurface;
     tex->_iosurfacePlane = plane;
     tex->_bytesPerRow = activeGpuBpr;
+    if (bindBiPlanarYCbCr) {
+        // Sampled as raw Cr/Y/Cb: a client that expects Apple's converted RGB draws green (NMV2CompositorYCbCr.h). Say which one asks.
+        nm_v2_kernel_note_refusal(ycbcrFmt == NM_FMT_YCBCR_P010 ? "10-bit video texture without colour conversion"
+                                                                : "8-bit video texture without colour conversion");
+    }
     tex->_plane1BytesPerRow = activePlane1GpuBpr;
     tex->_bytesPerImage = activeViewBytes;
     tex->_bufferOffset = activeBufOffset;
