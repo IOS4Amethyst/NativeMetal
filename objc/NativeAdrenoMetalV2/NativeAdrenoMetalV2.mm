@@ -1446,6 +1446,56 @@ static os_log_t nm_v2_os_log(void) {
     return sLog;
 }
 
+// The unified log cannot be read on a RAM-booted phone, so an iOS process's first few distinct refusals also go to the kernel's
+// boot log: an IOServiceOpen of type 0x4147xxxx is refused, but the accelerator keeps 0xC000|row as "start this row" and
+// 0x8000|a<<7|b as two characters of it (48 rows of 95 characters, shared by all processes). Sent once each from a background queue,
+// because a message is some 50 round trips.
+static std::atomic<mach_port_t> gNmV2RefusalService{MACH_PORT_NULL};
+static void nm_v2_kernel_note_refusal(const char *msg) {
+#if TARGET_OS_IPHONE
+    constexpr uint32_t kMaxPerProcess = 6u;
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static uint32_t sSeen[kMaxPerProcess];
+    static uint32_t sCount = 0;
+    const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
+    if (service == MACH_PORT_NULL || !strncmp(msg, "SPI-", 4)) return;
+    static const char kLongName[] = "newTextureWithDescriptor:";
+    if (!strncmp(msg, kLongName, sizeof(kLongName) - 1)) msg += sizeof(kLongName) - 1;
+    char line[96];
+    const char *prog = getprogname();
+    const int n = snprintf(line, sizeof(line), "%.16s: %s", prog ? prog : "?", msg);
+    if (n <= 0) return;
+    uint32_t h = 2166136261u; // FNV-1a over what is sent; it also picks the row
+    for (const char *c = line; *c; ++c) h = (h ^ (uint8_t)*c) * 16777619u;
+    bool fresh = false;
+    os_unfair_lock_lock(&sLock);
+    bool seen = false;
+    for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
+    if (!seen && sCount < kMaxPerProcess) {
+        sSeen[sCount++] = h;
+        fresh = true;
+    }
+    os_unfair_lock_unlock(&sLock);
+    if (!fresh) return;
+    NSString *text = [NSString stringWithUTF8String:line];
+    if (!text) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        auto send = [service](uint32_t value) {
+            io_connect_t c = MACH_PORT_NULL;
+            if (IOServiceOpen(service, mach_task_self(), 0x41470000u | value, &c) == KERN_SUCCESS && c != MACH_PORT_NULL) {
+                (void)IOServiceClose(c);
+            }
+        };
+        send(0xC000u | (h % 48u));
+        for (const char *c = text.UTF8String; c && *c; c += c[1] ? 2 : 1) {
+            send(0x8000u | ((uint32_t)(c[0] & 0x7f) << 7) | (uint32_t)(c[1] & 0x7f));
+        }
+    });
+#else
+    (void)msg;
+#endif
+}
+
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
@@ -1458,6 +1508,7 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     if (n <= 0) return;
     // Driver messages carry formats, sizes, selectors and error text only, so they are public.
     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
+    nm_v2_kernel_note_refusal(msg);
 }
 
 // Log each distinct (code, message) error once per process, so a refusal is visible even when the
@@ -45931,6 +45982,11 @@ static Class nm_v2_metal_device_class(void) {
     nm_v2_fill_base_limits(deviceObj);
 #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
     nm_v2_scanout::startIfCompositor((id<MTLDevice>)deviceObj, state->_acceleratorPort);
+    mach_port_t noRefusalService = MACH_PORT_NULL;
+    if (state->_acceleratorPort != MACH_PORT_NULL &&
+        gNmV2RefusalService.compare_exchange_strong(noRefusalService, state->_acceleratorPort)) {
+        (void)IOObjectRetain(state->_acceleratorPort); // kept for the process's life: a message may be sent after the device is gone
+    }
     nm_v2_sbshape::deviceCreated(state->_acceleratorPort);
 #endif
     return (NativeAdrenoMetalDevice *)deviceObj;
