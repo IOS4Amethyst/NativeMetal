@@ -45944,6 +45944,7 @@ static Class nm_v2_metal_device_class(void) {
 
 // GPU hand-off server for the display driver (sheng-fb-gpu=1): the render server's frames reach the scanout by GPU blit.
 #include "NMV2ScanoutServer.h"
+#include "NMV2CompositorYCbCr.h"
 #include "NMV2SpringBoardShape.h"
 
 @implementation NativeAdrenoMetalDevice
@@ -45987,6 +45988,18 @@ static Class nm_v2_metal_device_class(void) {
         gNmV2RefusalService.compare_exchange_strong(noRefusalService, state->_acceleratorPort)) {
         (void)IOObjectRetain(state->_acceleratorPort); // kept for the process's life: a message may be sent after the device is gone
     }
+    static dispatch_once_t sVideoColourOnce;
+    dispatch_once(&sVideoColourOnce, ^{
+        const char *program = getprogname();
+        if (!program || strcmp(program, "backboardd") != 0) return;
+        // The meaning of the bit was read in iOS 27.0.1; another major version's flags are not known.
+        if ([NSProcessInfo processInfo].operatingSystemVersion.majorVersion != 27) return;
+        const bool on = nm_v2_ycbcr::forceShaderInCompositor(
+            program, getenv("NM_V2_CA_YCBCR_SHADER"),
+            reinterpret_cast<nm_v2_ycbcr::GetFlags>(dlsym(RTLD_DEFAULT, "CARenderGetGlobalFeatureFlags")),
+            reinterpret_cast<nm_v2_ycbcr::SetFlags>(dlsym(RTLD_DEFAULT, "CARenderSetGlobalFeatureFlags")));
+        nm_v2_kernel_note_refusal(on ? "video colours: compositor shader on" : "video colours: compositor shader NOT set");
+    });
     nm_v2_sbshape::deviceCreated(state->_acceleratorPort);
 #endif
     return (NativeAdrenoMetalDevice *)deviceObj;

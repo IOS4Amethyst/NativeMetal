@@ -66,15 +66,15 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
         subprocess.run([str(Path(td) / "c11_cabi_check")], check=True)
 
 
-def run_scanout_strips_tests(repo_root: Path) -> None:
-    """The scanout copy's planner; the header is plain C++, only its caller needs Metal."""
+def run_objc_header_test(repo_root: Path, name: str) -> None:
+    """A test of a plain C++ header beside the driver; only the header's caller needs Metal."""
     with tempfile.TemporaryDirectory() as td:
-        bin_path = Path(td) / "nmv2_scanout_strips_test"
+        bin_path = Path(td) / name
         subprocess.run(
             [
                 "g++", "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                str(repo_root / "objc/NativeAdrenoMetalV2/tests/nmv2_scanout_strips_test.cpp"),
+                str(repo_root / f"objc/NativeAdrenoMetalV2/tests/{name}.cpp"),
                 "-o", str(bin_path),
             ],
             check=True,
@@ -691,7 +691,8 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
-    run_scanout_strips_tests(repo_root)
+    run_objc_header_test(repo_root, "nmv2_scanout_strips_test")
+    run_objc_header_test(repo_root, "nmv2_compositor_ycbcr_test")
     run_pm4_a740_tests(repo_root)
     run_compiler_shim_tests(repo_root)
     return 0
