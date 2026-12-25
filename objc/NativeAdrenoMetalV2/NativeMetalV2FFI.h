@@ -88,6 +88,8 @@ typedef struct NmV2TelemetrySnapshot {
 } NmV2TelemetrySnapshot;
 
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+// Reason of the last failed nm_v2_device_create in this process; returns the length without the NUL.
+uint32_t nm_v2_device_create_error(char *buf, uint32_t buf_len);
 void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);

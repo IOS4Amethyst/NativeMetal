@@ -1547,6 +1547,20 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
 #endif
 }
 
+// MediaRemoteUI stops when MediaCoreUI's Metal context is nil. Its steps are told as they succeed, so the missing row names the one
+// that did not.
+static void nm_v2_trace_media_ui(const char *step) {
+#if TARGET_OS_IPHONE
+    static const bool sMediaUI = []() {
+        const char *prog = getprogname();
+        return prog && !strcmp(prog, "MediaRemoteUI");
+    }();
+    if (sMediaUI) nm_v2_kernel_note_refusal(step, true);
+#else
+    (void)step;
+#endif
+}
+
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
@@ -41297,8 +41311,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     q->_submitQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.submit", qAttr);
     q->_callbackQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.callback", qAttr);
     if (!q->_submitQueue || !q->_callbackQueue) {
+        nm_v2_kernel_note_refusal("no command queue", true);
         return nil;
     }
+    nm_v2_trace_media_ui("queue made");
     dispatch_queue_set_specific(q->_submitQueue, &kNMV2SubmitQueueKey, (__bridge void *)q, nullptr);
     if (st && st->_useRealtimeExecutors) {
         q->_rtSubmitExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-submit");
@@ -41621,6 +41637,8 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
         NSString *note = [NSString stringWithFormat:@"no lib %@ u%d %@", bundle.bundlePath.lastPathComponent ?: @"nil bundle", url != nil,
                                                     why.localizedDescription ?: @"no error"];
         nm_v2_kernel_note_refusal(note.UTF8String ?: "no lib", true);
+    } else {
+        nm_v2_trace_media_ui("library made");
     }
     if (error) *error = why;
     return library;
@@ -46179,19 +46197,37 @@ static Class nm_v2_metal_device_class(void) {
         [keptShells addObject:self];
     }
 
-    if (!port || !nm_check_publish_marker()) {
+    if (!port) {
+        return nil;
+    }
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+    // Before anything can fail: a program that gets no device may stop at once (MediaRemoteUI), so each failure is told here.
+    mach_port_t noRefusalService = MACH_PORT_NULL;
+    if (gNmV2RefusalService.compare_exchange_strong(noRefusalService, port)) {
+        (void)IOObjectRetain(port); // kept for the process's life: a message may be sent after the device is gone
+    }
+#endif
+    if (!nm_check_publish_marker()) {
+        nm_v2_kernel_note_refusal("no device: publish marker not readable", true);
         return nil;
     }
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
     if (!state) {
+        char why[64] = "";
+        (void)nm_v2_device_create_error(why, sizeof(why));
+        char note[96];
+        snprintf(note, sizeof(note), "no device: %s", why[0] ? why : "state");
+        nm_v2_kernel_note_refusal(note, true);
         return nil;
     }
     Class cls = nm_v2_metal_device_class();
     if (!cls) {
+        nm_v2_kernel_note_refusal("no device: class", true);
         return nil;
     }
     id deviceObj = [[cls alloc] init];
     if (!deviceObj) {
+        nm_v2_kernel_note_refusal("no device: object", true);
         return nil;
     }
     state->_device = deviceObj;
@@ -46200,11 +46236,7 @@ static Class nm_v2_metal_device_class(void) {
     nm_v2_fill_base_limits(deviceObj);
 #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
     nm_v2_scanout::startIfCompositor((id<MTLDevice>)deviceObj, state->_acceleratorPort);
-    mach_port_t noRefusalService = MACH_PORT_NULL;
-    if (state->_acceleratorPort != MACH_PORT_NULL &&
-        gNmV2RefusalService.compare_exchange_strong(noRefusalService, state->_acceleratorPort)) {
-        (void)IOObjectRetain(state->_acceleratorPort); // kept for the process's life: a message may be sent after the device is gone
-    }
+    nm_v2_trace_media_ui("device made");
     static dispatch_once_t sVideoColourOnce;
     dispatch_once(&sVideoColourOnce, ^{
         const char *program = getprogname();

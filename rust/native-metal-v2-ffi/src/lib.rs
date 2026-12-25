@@ -1612,6 +1612,34 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     Box::into_raw(dev)
 }
 
+/// Why the last `nm_v2_device_create` in this process failed. There is no device to ask then.
+static CREATE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn note_create_error(stage: &str, error: &dyn core::fmt::Debug) {
+    if let Ok(mut text) = CREATE_ERROR.lock() {
+        *text = format!("{stage} {error:?}");
+    }
+}
+
+/// Copies the reason of the last failed `nm_v2_device_create` into `buf` (NUL-terminated).
+/// Returns the number of bytes copied excluding NUL (0 if none failed or on invalid args).
+///
+/// # Safety
+/// `buf` must be null or point to `buf_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_device_create_error(buf: *mut core::ffi::c_char, buf_len: u32) -> u32 {
+    if buf.is_null() || buf_len == 0 {
+        return 0;
+    }
+    let text = CREATE_ERROR.lock().map(|t| t.clone()).unwrap_or_default();
+    let n = text.len().min(buf_len as usize - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(text.as_ptr(), buf.cast::<u8>(), n);
+        *buf.add(n) = 0;
+    }
+    n as u32
+}
+
 /// Create a NativeAdrenoMetalV2 device bound to XNU `AGXAccelerator` `io_service_t`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_create(
@@ -1630,7 +1658,10 @@ pub extern "C" fn nm_v2_device_create(
             accelerator_port,
         ) {
             Ok(t) => t,
-            Err(_) => return NM_V2_ERR_BACKEND,
+            Err(e) => {
+                note_create_error("open", &e);
+                return NM_V2_ERR_BACKEND;
+            }
         };
         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let transport = {
@@ -1649,7 +1680,10 @@ pub extern "C" fn nm_v2_device_create(
 
         let backend = match XnuAdrenoBackend::new(transport, 1) {
             Ok(b) => b,
-            Err(_) => return NM_V2_ERR_BACKEND,
+            Err(e) => {
+                note_create_error("setup", &e);
+                return NM_V2_ERR_BACKEND;
+            }
         };
         unsafe {
             *out_dev = device_create_with_backend(backend);
