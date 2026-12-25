@@ -19051,6 +19051,66 @@ struct AirLinkedCompileBundle {
     }
 };
 
+// With the file log-shaders in the driver's bundle, every shader an iOS process compiled itself goes to the kernel's boot log, one row each:
+// program|function|ms|flags[r=error][w=local size][g=address mask][u=UBO specs][l=linked+stitched+tables+missing]|index:type:hex,... The rows feed nm_air_precompile's
+// --fc-manifest, so the next seed pack holds these too, and they show what the pack missed. Rows with g, u or l cannot be precompiled.
+static void nm_v2_kernel_note_shader(const NmAirCompileRequest &req, NmAirStatus status, uint64_t compileNs) {
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+    static bool sEnabled = false;
+    static dispatch_queue_t sQueue = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *res = [NSBundle bundleForClass:[NMV2Function class]].resourcePath;
+        NSString *mark = res ? [res stringByAppendingPathComponent:@"log-shaders"] : nil;
+        sEnabled = mark && access(mark.fileSystemRepresentation, R_OK) == 0;
+        if (sEnabled) sQueue = dispatch_queue_create("NativeAdrenoMetal.log-shaders",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
+    if (!sEnabled || service == MACH_PORT_NULL) return;
+    char line[160];
+    const char *prog = getprogname();
+    size_t n = 0;
+    auto add = [&](const char *fmt, auto... values) {
+        if (n >= sizeof(line)) return;
+        const int w = snprintf(line + n, sizeof(line) - n, fmt, values...);
+        n = w < 0 ? sizeof(line) : n + (size_t)w; // past the end: the row was cut
+    };
+    add("%.14s|%.60s|%u|%x", prog ? prog : "?", req.function_name ? req.function_name : "?", (unsigned)(compileNs / 1000000u), (unsigned)req.flags);
+    if (status != NM_AIR_OK) add("r%d", (int)status);
+    if (req.local_size_override[0]) add("w%ux%ux%u", req.local_size_override[0], req.local_size_override[1], req.local_size_override[2]);
+    if (req.global_addr_buffer_mask) add("g%x", req.global_addr_buffer_mask);
+    if (req.ubo_spec_count) add("u%u", req.ubo_spec_count);
+    if (req.linked_function_count || req.stitched_function_count || req.visible_function_table_count || req.missing_linked_function_count) {
+        add("l%u+%u+%u+%u", req.linked_function_count, req.stitched_function_count, req.visible_function_table_count, req.missing_linked_function_count);
+    }
+    for (uint32_t i = 0; i < req.func_constant_count; ++i) {
+        const NmAirFuncConstValue &fc = req.func_constants[i];
+        add("%c%u:%x:", i ? ',' : '|', fc.index, fc.type);
+        for (uint32_t b = 0; b < fc.size && b < sizeof(fc.data); ++b) add("%02x", fc.data[b]);
+    }
+    if (n >= sizeof(line)) line[sizeof(line) - 2] = '~';
+    NSString *text = [NSString stringWithUTF8String:line];
+    if (!text) return;
+    dispatch_async(sQueue, ^{
+        auto send = [service](uint32_t value) {
+            io_connect_t c = MACH_PORT_NULL;
+            if (IOServiceOpen(service, mach_task_self(), 0x41470000u | value, &c) == KERN_SUCCESS && c != MACH_PORT_NULL) {
+                (void)IOServiceClose(c);
+            }
+        };
+        send(0xC040u);
+        for (const char *c = text.UTF8String; c && *c; c += c[1] ? 2 : 1) {
+            send(0x8000u | ((uint32_t)(c[0] & 0x7f) << 7) | (uint32_t)(c[1] & 0x7f));
+        }
+    });
+#else
+    (void)req;
+    (void)status;
+    (void)compileNs;
+#endif
+}
+
 // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
 // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
 // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
@@ -19272,6 +19332,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
             } else {
                 BOOL needArmTeardown = NO;
+                uint64_t compileNs = 0;
                 NMV2_AIR_COMPILER_LOCK(st) {
                     if (!st->_airCompiler) {
                         const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
@@ -19279,8 +19340,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                     }
                     if (st->_airCompiler) {
                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                        const uint64_t compileStartNs = st->_airCompilerLastUseNs;
                         ast = nm_air_compile(st->_airCompiler, &req, &compiled);
                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                        compileNs = st->_airCompilerLastUseNs - compileStartNs;
                         if (!st->_airCompilerTeardownPending) {
                             st->_airCompilerTeardownPending = YES;
                             needArmTeardown = YES;
@@ -19289,6 +19352,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                     }
                 }
+                nm_v2_kernel_note_shader(req, ast, compileNs);
                 if (ast == NM_AIR_OK && haveKey && cacheDir) {
                     // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
                     (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
