@@ -1499,7 +1499,7 @@ static os_log_t nm_v2_os_log(void) {
 // 0x8000|a<<7|b as two characters of it (48 rows of 95 characters, shared by all processes). Sent once each from a background queue,
 // because a message is some 50 round trips.
 static std::atomic<mach_port_t> gNmV2RefusalService{MACH_PORT_NULL};
-static void nm_v2_kernel_note_refusal(const char *msg) {
+static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = false) {
 #if TARGET_OS_IPHONE
     constexpr uint32_t kMaxPerProcess = 6u;
     static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
@@ -1527,7 +1527,7 @@ static void nm_v2_kernel_note_refusal(const char *msg) {
     if (!fresh) return;
     NSString *text = [NSString stringWithUTF8String:line];
     if (!text) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_block_t write = ^{
         auto send = [service](uint32_t value) {
             io_connect_t c = MACH_PORT_NULL;
             if (IOServiceOpen(service, mach_task_self(), 0x41470000u | value, &c) == KERN_SUCCESS && c != MACH_PORT_NULL) {
@@ -1538,9 +1538,12 @@ static void nm_v2_kernel_note_refusal(const char *msg) {
         for (const char *c = text.UTF8String; c && *c; c += c[1] ? 2 : 1) {
             send(0x8000u | ((uint32_t)(c[0] & 0x7f) << 7) | (uint32_t)(c[1] & 0x7f));
         }
-    });
+    };
+    if (beforeReturning) write();
+    else dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), write);
 #else
     (void)msg;
+    (void)beforeReturning;
 #endif
 }
 
@@ -19051,9 +19054,12 @@ struct AirLinkedCompileBundle {
     }
 };
 
+#include "NMV2ShaderRows.h"
 // With the file log-shaders in the driver's bundle, every shader an iOS process compiled itself goes to the kernel's boot log, one row each:
 // program|function|ms|flags[r=error][w=local size][g=address mask][u=UBO specs][l=linked+stitched+tables+missing]|index:type:hex,... The rows feed nm_air_precompile's
 // --fc-manifest, so the next seed pack holds these too, and they show what the pack missed. Rows with g, u or l cannot be precompiled.
+// Constants with following indices, one type and one byte each share an item (7:1:0100 is 7 and 8). A shader longer than a kernel row goes on
+// in the next one: the row ends with ~xx and its continuation starts with +xx|, xx being the same two digits.
 static void nm_v2_kernel_note_shader(const NmAirCompileRequest &req, NmAirStatus status, uint64_t compileNs) {
 #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
     static bool sEnabled = false;
@@ -19068,7 +19074,7 @@ static void nm_v2_kernel_note_shader(const NmAirCompileRequest &req, NmAirStatus
     });
     const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
     if (!sEnabled || service == MACH_PORT_NULL) return;
-    char line[160];
+    char line[1024];
     const char *prog = getprogname();
     size_t n = 0;
     auto add = [&](const char *fmt, auto... values) {
@@ -19086,12 +19092,14 @@ static void nm_v2_kernel_note_shader(const NmAirCompileRequest &req, NmAirStatus
     }
     for (uint32_t i = 0; i < req.func_constant_count; ++i) {
         const NmAirFuncConstValue &fc = req.func_constants[i];
-        add("%c%u:%x:", i ? ',' : '|', fc.index, fc.type);
+        const NmAirFuncConstValue *before = i ? &req.func_constants[i - 1] : nullptr;
+        if (!before || before->index + 1u != fc.index || before->type != fc.type || before->size != 1u || fc.size != 1u) {
+            add("%c%u:%x:", i ? ',' : '|', fc.index, fc.type);
+        }
         for (uint32_t b = 0; b < fc.size && b < sizeof(fc.data); ++b) add("%02x", fc.data[b]);
     }
-    if (n >= sizeof(line)) line[sizeof(line) - 2] = '~';
-    NSString *text = [NSString stringWithUTF8String:line];
-    if (!text) return;
+    if (n >= sizeof(line)) return; // no real shader has this many constants, and a cut one is of no use
+    std::vector<std::string> rows = nm_v2_shader_rows::split(line);
     dispatch_async(sQueue, ^{
         auto send = [service](uint32_t value) {
             io_connect_t c = MACH_PORT_NULL;
@@ -19099,9 +19107,11 @@ static void nm_v2_kernel_note_shader(const NmAirCompileRequest &req, NmAirStatus
                 (void)IOServiceClose(c);
             }
         };
-        send(0xC040u);
-        for (const char *c = text.UTF8String; c && *c; c += c[1] ? 2 : 1) {
-            send(0x8000u | ((uint32_t)(c[0] & 0x7f) << 7) | (uint32_t)(c[1] & 0x7f));
+        for (const std::string &row : rows) {
+            send(0xC040u);
+            for (const char *c = row.c_str(); *c; c += c[1] ? 2 : 1) {
+                send(0x8000u | ((uint32_t)(c[0] & 0x7f) << 7) | (uint32_t)(c[1] & 0x7f));
+            }
         }
     });
 #else
@@ -41597,13 +41607,23 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
 
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
     NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
-    if (!url) {
-        if (error) {
-            *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"default.metallib not found in bundle");
-        }
-        return nil;
+    if (!url && bundle.bundlePath.length > 0) {
+        // A bundle whose directory cannot be listed has no resources for CFBundle, although the file opens by its path.
+        NSString *path = [bundle.bundlePath stringByAppendingPathComponent:@"default.metallib"];
+        if (access(path.fileSystemRepresentation, R_OK) == 0) url = [NSURL fileURLWithPath:path isDirectory:NO];
     }
-    return [self newLibraryWithURL:url error:error];
+    NSError *why = nil;
+    id<MTLLibrary> library = nil;
+    if (url) library = [self newLibraryWithURL:url error:&why];
+    else why = nm_make_error(NM_V2_ERR_INVALID_ARG, @"default.metallib not found in bundle");
+    if (!library) {
+        // Told before returning: MediaRemoteUI stops at once without this library.
+        NSString *note = [NSString stringWithFormat:@"no lib %@ u%d %@", bundle.bundlePath.lastPathComponent ?: @"nil bundle", url != nil,
+                                                    why.localizedDescription ?: @"no error"];
+        nm_v2_kernel_note_refusal(note.UTF8String ?: "no lib", true);
+    }
+    if (error) *error = why;
+    return library;
 }
 
 - (id<MTLLibrary>)newDefaultLibrary {
