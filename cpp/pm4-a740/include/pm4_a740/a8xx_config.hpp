@@ -33,25 +33,26 @@ struct SysmemCacheLayout {
 // Sysmem-mode GMEM carve-up, packed from the top of GMEM the way
 // fd6_calc_gmem_cache_offsets() does for chip 8 (one CCU on A810).
 //
-// UNCONFIRMED: Mesa's a8xx_gen1 sysmem sizes (depth 256 KiB, color 128 KiB,
-// VPC attr 128 KiB, pos 64 KiB, BV pos 32 KiB = 608 KiB) do not fit in a
-// 576 KiB GMEM, so the depth CCU is cut to HALF (128 KiB) here. Check this
-// against a KGSL/Turnip capture from the phone; NM_A810_SYSMEM_DEPTH_CCU
-// (0..3, enum a6xx_ccu_cache_size) overrides the depth fraction.
+// Sizes are Mesa's a8xx_vpc_cache_sm bucket (d60076223315, MR 46240): VPC attr
+// 32 KiB, pos 12 KiB, BV pos 20 KiB. The older a8xx_gen1 values (128/64/32 KiB)
+// belong to the larger Gen8 parts and, with both CCUs at FULL, need 608 KiB of
+// the A810's 576. With the small bucket everything fits: 448 KiB, depth at FULL.
+// NM_A810_SYSMEM_DEPTH_CCU (0..3, enum a6xx_ccu_cache_size) overrides the depth
+// fraction.
 inline SysmemCacheLayout a810_sysmem_layout() {
     uint32_t gmem = kA810GmemBytes;
     if (const char *e = std::getenv("NM_A810_GMEM_BYTES"); e && e[0]) {
         gmem = static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
     }
-    uint32_t depth_frac = kCcuHalf;
+    uint32_t depth_frac = kCcuFull;
     if (const char *e = std::getenv("NM_A810_SYSMEM_DEPTH_CCU"); e && e[0]) {
         depth_frac = static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) & 3u;
     }
     constexpr uint32_t kDepthFull = 256u * 1024u;
     SysmemCacheLayout l{};
-    l.vpc_bv_pos_size = 32u * 1024u;
-    l.vpc_attr_size = 128u * 1024u;
-    l.vpc_pos_size = 64u * 1024u;
+    l.vpc_bv_pos_size = 20u * 1024u;
+    l.vpc_attr_size = 32u * 1024u;
+    l.vpc_pos_size = 12u * 1024u;
     l.color_fraction = kCcuFull;
     l.depth_fraction = depth_frac;
     const uint32_t color_size = 128u * 1024u;
