@@ -1561,6 +1561,43 @@ static void nm_v2_trace_media_ui(const char *step) {
 #endif
 }
 
+// WebGL fails in WebKit's GPU process without any driver error (webglsamples aquarium, kaud51 and kaud52). ANGLE is the client there that
+// compiles its shaders from source, so the first source library and the first pipeline after it are told with their time: a row that
+// begins and never ends names the step that hangs, no row at all means ANGLE never got that far.
+static std::atomic<uint32_t> gNmV2WebSourceLibraries{0};
+static bool nm_v2_is_webkit_gpu(void) {
+#if TARGET_OS_IPHONE
+    static const bool sWebGPU = []() {
+        const char *prog = getprogname();
+        return prog && !strncmp(prog, "com.apple.WebKit.GPU", 20);
+    }();
+    return sWebGPU;
+#else
+    return false;
+#endif
+}
+struct NMV2WebStep {
+    const char *what;
+    bool on;
+    uint64_t start;
+    NMV2WebStep(const char *name, std::atomic<bool> &told, bool wanted) : what(name), on(false), start(0) {
+        if (!wanted || !nm_v2_is_webkit_gpu() || told.exchange(true, std::memory_order_relaxed)) return;
+        on = true;
+        start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        char line[64];
+        snprintf(line, sizeof(line), "%s begins", what);
+        nm_v2_kernel_note_refusal(line, true);
+    }
+    void done(bool ok) {
+        if (!on) return;
+        on = false;
+        char line[64];
+        snprintf(line, sizeof(line), "%s %s %llu ms", what, ok ? "made" : "nil",
+                 (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000ull));
+        nm_v2_kernel_note_refusal(line, true);
+    }
+};
+
 static void nm_v2_oslog_err(const char *fmt, ...) {
     static std::atomic<uint32_t> sOsLogCount{0};
     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
@@ -42444,6 +42481,17 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source
                                options:(MTLCompileOptions *)options
                                  error:(NSError **)error {
+    static std::atomic<bool> sTold{false};
+    NMV2WebStep step("source library", sTold, true);
+    id<MTLLibrary> made = [self _nmV2LibraryWithSource:source options:options error:error];
+    if (made) gNmV2WebSourceLibraries.fetch_add(1u, std::memory_order_relaxed);
+    step.done(made != nil);
+    return made;
+}
+
+- (id<MTLLibrary>)_nmV2LibraryWithSource:(NSString *)source
+                                 options:(MTLCompileOptions *)options
+                                   error:(NSError **)error {
     if (!source || source.length == 0) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MSL source string is empty");
         return nil;
@@ -44151,6 +44199,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                              error:(NSError **)error {
+    static std::atomic<bool> sTold{false};
+    NMV2WebStep step("pipeline", sTold, gNmV2WebSourceLibraries.load(std::memory_order_relaxed) != 0u);
+    id<MTLRenderPipelineState> made = [self _nmV2RenderPipelineStateWithDescriptor:descriptor error:error];
+    step.done(made != nil);
+    return made;
+}
+
+- (id<MTLRenderPipelineState>)_nmV2RenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                               error:(NSError **)error {
     NM_CPUPROF_SCOPE(kNmProfNewPSO);
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
