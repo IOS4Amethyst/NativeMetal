@@ -4073,7 +4073,7 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
     }
     let cpu_token = cmap_rep.token;
 
-    let (cpu_ptr, mapped_len) = match crate::transport::iokit::map_cpu_view_raw(connect, cpu_token) {
+    let (cpu_ptr, mapped_len) = match crate::transport::iokit::map_cpu_view_raw(connect, Some(selector), cpu_token) {
         Ok(v) => v,
         Err(e) => {
             let failed_cleanup = cleanup_raw(handle, cpu_token, core::ptr::null_mut());

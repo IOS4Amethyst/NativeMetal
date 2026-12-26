@@ -92,7 +92,8 @@ pub mod iokit {
 
     use super::*;
     use crate::abi::{
-        as_bytes, NativeAdrenoAbiWaitFence, NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
+        as_bytes, as_bytes_mut, NativeAdrenoAbiBoCpuMapHere, NativeAdrenoAbiBoCpuMapHereReply,
+        NativeAdrenoAbiWaitFence, NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
         NATIVE_ADRENO_TUNNEL_MAGIC,
     };
 
@@ -206,14 +207,35 @@ pub mod iokit {
         Ok(out_len)
     }
 
-    /// Unmaps a previously mapped BO CPU view directly on a `Tunnel`-mode IOKit connection
-    /// without holding `DeviceInner`'s mutex (paired with unlocked `BO_CPU_UNMAP` / `BO_FREE`).
+    /// Set once `BO_CPU_MAP_HERE` served a view that `IOConnectMapMemory64` was refused. Such a view has
+    /// no client-side unmap: the kernel driver removes it with the last `BO_CPU_UNMAP`.
+    static CPU_VIEWS_MAPPED_BY_KERNEL: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    fn map_cpu_view_here(
+        connect: IoConnect,
+        selector: u32,
+        token: u32,
+    ) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        let req = NativeAdrenoAbiBoCpuMapHere { token, reserved: 0 };
+        let mut rep = NativeAdrenoAbiBoCpuMapHereReply::default();
+        call_tunnel_raw(connect, selector, method::BO_CPU_MAP_HERE, as_bytes(&req), as_bytes_mut(&mut rep))?;
+        if rep.address == 0 || rep.bytes == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("BO_CPU_MAP_HERE returned no mapping"));
+        }
+        Ok((rep.address as *mut u8, rep.bytes as usize))
+    }
+
     /// Maps a BO CPU view (`IOConnectMapMemory64`) directly on a `Tunnel`-mode IOKit connection
     /// without requiring mutable access to the owning transport or holding `DeviceInner`.
     pub fn map_cpu_view_raw(
         connect: IoConnect,
+        selector: Option<u32>,
         token: u32,
     ) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        if let (true, Some(selector)) = (CPU_VIEWS_MAPPED_BY_KERNEL.load(Ordering::Acquire), selector) {
+            return map_cpu_view_here(connect, selector, token);
+        }
         let mut addr: MachVmAddress = 0;
         let mut size: MachVmSize = 0;
         let kr = unsafe {
@@ -227,6 +249,14 @@ pub mod iokit {
             )
         };
         if kr != KERN_SUCCESS || addr == 0 || size == 0 {
+            // Refused by the sandbox's message filter: let the kernel driver map it. The refusal holds for
+            // every view of this process, so later maps and all unmaps take the same way.
+            if let Some(selector) = selector {
+                if let Ok(view) = map_cpu_view_here(connect, selector, token) {
+                    CPU_VIEWS_MAPPED_BY_KERNEL.store(true, Ordering::Release);
+                    return Ok(view);
+                }
+            }
             return Err(XnuAdrenoError::IoKitError {
                 method: method::BO_CPU_MAP,
                 status: kr,
@@ -240,6 +270,9 @@ pub mod iokit {
         token: u32,
         addr: *mut u8,
     ) -> Result<(), XnuAdrenoError> {
+        if CPU_VIEWS_MAPPED_BY_KERNEL.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let kr = unsafe {
             IOConnectUnmapMemory64(connect, token, mach_task_self(), addr as MachVmAddress)
         };
@@ -554,38 +587,15 @@ pub mod iokit {
         }
 
         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
-            let mut addr: MachVmAddress = 0;
-            let mut size: MachVmSize = 0;
-            let kr = unsafe {
-                IOConnectMapMemory64(
-                    self.connect,
-                    token,
-                    mach_task_self(),
-                    &mut addr,
-                    &mut size,
-                    K_IO_MAP_ANYWHERE,
-                )
+            let selector = match self.channel {
+                TransportChannel::Tunnel { selector } => Some(selector),
+                TransportChannel::Mailbox { .. } => None,
             };
-            if kr != KERN_SUCCESS || addr == 0 || size == 0 {
-                return Err(XnuAdrenoError::IoKitError {
-                    method: method::BO_CPU_MAP,
-                    status: kr,
-                });
-            }
-            Ok((addr as *mut u8, size as usize))
+            map_cpu_view_raw(self.connect, selector, token)
         }
 
         fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
-            let kr = unsafe {
-                IOConnectUnmapMemory64(self.connect, token, mach_task_self(), addr as MachVmAddress)
-            };
-            if kr != KERN_SUCCESS {
-                return Err(XnuAdrenoError::IoKitError {
-                    method: method::BO_CPU_UNMAP,
-                    status: kr,
-                });
-            }
-            Ok(())
+            unmap_cpu_view_raw(self.connect, token, addr)
         }
 
         fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {

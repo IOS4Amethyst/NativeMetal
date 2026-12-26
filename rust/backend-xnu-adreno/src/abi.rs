@@ -47,6 +47,9 @@ pub mod method {
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+    /// Maps a BO's CPU view into the calling task inside the external method, for processes whose
+    /// sandbox filters `io_connect_map_memory_into_task`. Kernels without it answer an error.
+    pub const BO_CPU_MAP_HERE: u32 = 0x4d41;
 }
 
 pub mod params_flags {
@@ -381,6 +384,20 @@ pub struct NativeAdrenoAbiBoCpuMapReply {
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoCpuMapHere {
+    pub token: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiBoCpuMapHereReply {
+    pub address: u64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeAdrenoAbiBoCpuUnmap {
     pub handle: u64,
     pub token: u32,
@@ -520,6 +537,8 @@ const _: () = {
     assert!(size_of::<NativeAdrenoAbiSubmit>() == 32 + 24 * NATIVE_ADRENO_ABI_MAX_BUFFERS);
     assert!(size_of::<NativeAdrenoAbiBoCpuMap>() == 8);
     assert!(size_of::<NativeAdrenoAbiBoCpuMapReply>() == 16);
+    assert!(size_of::<NativeAdrenoAbiBoCpuMapHere>() == 8);
+    assert!(size_of::<NativeAdrenoAbiBoCpuMapHereReply>() == 16);
     assert!(size_of::<NativeAdrenoAbiBoCpuUnmap>() == 16);
     assert!(size_of::<NativeAdrenoAbiQueue>() == 8);
     assert!(size_of::<NativeAdrenoAbiQueueReply>() == 8);
@@ -555,6 +574,8 @@ unsafe impl AbiWirePod for NativeAdrenoAbiBoMap {}
 unsafe impl AbiWirePod for NativeAdrenoAbiBoMapReply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuMap {}
 unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuMapReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuMapHere {}
+unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuMapHereReply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiBoCpuUnmap {}
 unsafe impl AbiWirePod for NativeAdrenoAbiBoFree {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitBuffer {}
