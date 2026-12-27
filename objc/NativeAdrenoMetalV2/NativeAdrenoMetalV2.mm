@@ -11509,7 +11509,11 @@ static inline BOOL nm_v2_texture_layout_block_metrics(MTLPixelFormat mtlFmt,
         const uint64_t ld = is3D ? ((d >> l) ? (uint64_t)(d >> l) : 1ULL) : 1ULL;
         const uint64_t bx = (lw + bw - 1ULL) / bw;
         const uint64_t by = (lh + bh - 1ULL) / bh;
-        const uint64_t rowBytes = ((bx * (uint64_t)bpp) + 63ULL) & ~63ULL;
+        // Block-compressed rows stay tight. ImageIO's ATX writer marks a file as pre-twiddled even when
+        // its process has no Metal device, and then stores plain tight rows; with the same layout here
+        // both kinds of file read back the same (newTextureWithBytesNoCopy: below).
+        const uint64_t tightRow = bx * (uint64_t)bpp;
+        const uint64_t rowBytes = (bw > 1u || bh > 1u) ? tightRow : ((tightRow + 63ULL) & ~63ULL);
         const uint64_t sliceBytes = by * rowBytes;
         _levelOffset[l] = off;
         _levelRowBytes[l] = rowBytes;
@@ -11523,7 +11527,7 @@ static inline BOOL nm_v2_texture_layout_block_metrics(MTLPixelFormat mtlFmt,
     _size = (NSUInteger)std::max<uint64_t>((total + alignMask) & ~alignMask, (uint64_t)_alignment);
 
     // Deterministic non-zero 128-bit watermark uniquely identifying this linear layout.
-    uint64_t k0 = 0x4E4D5632544C4159ULL ^ ((uint64_t)desc.pixelFormat << 32) ^ (uint64_t)w ^ ((uint64_t)h << 16);
+    uint64_t k0 = 0x4E4D5632544C415AULL ^ ((uint64_t)desc.pixelFormat << 32) ^ (uint64_t)w ^ ((uint64_t)h << 16);
     uint64_t k1 = 0x585231304C494E52ULL ^ ((uint64_t)d << 32) ^ ((uint64_t)mips << 24) ^
                   ((uint64_t)slices << 8) ^ ((uint64_t)bw << 4) ^ (uint64_t)bh ^ ((uint64_t)bpp << 48);
     if (k0 == 0ULL) k0 = 1ULL;
@@ -41109,6 +41113,49 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     return tex;
 }
 
+// Compressed pictures handed over without a row size (CoreAnimation's app snapshots) are in this device's
+// NMV2LinearTextureLayout order. Its tight rows cannot be sampled in place, so they are uploaded.
+- (id<MTLTexture>)_newBlockTextureCopyingLayoutBytes:(const void *)bytes
+                                              length:(NSUInteger)length
+                                          descriptor:(MTLTextureDescriptor *)desc
+                                         deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+    NMV2LinearTextureLayout *layout = [[NMV2LinearTextureLayout alloc] initWithDescriptor:desc
+                                                                     isHeapOrBufferBacked:NO];
+    if (!layout || layout->_is3D) {
+        nm_v2_oslog_err("newTexNoCopy -> nil (no block layout fmt=%lu %lux%lu)", (unsigned long)desc.pixelFormat,
+                        (unsigned long)desc.width, (unsigned long)desc.height);
+        return nil;
+    }
+    const NSUInteger last = layout->_mipLevels - 1u;
+    const uint64_t need = (uint64_t)(layout->_arraySlices - 1u) * layout->_sliceStrideBytes +
+                          layout->_levelOffset[last] + layout->_levelSliceBytes[last];
+    if (need > (uint64_t)length) {
+        nm_v2_oslog_err("newTexNoCopy -> nil (short fmt=%lu %lux%lu need=%llu len=%lu)",
+                        (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height,
+                        (unsigned long long)need, (unsigned long)length);
+        return nil;
+    }
+    MTLTextureDescriptor *shared = [desc copy];
+    shared.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [self newTextureWithDescriptor:shared];
+    if (!tex) return nil;
+    const uint8_t *base = (const uint8_t *)bytes;
+    for (NSUInteger s = 0; s < layout->_arraySlices; ++s) {
+        for (NSUInteger l = 0; l < layout->_mipLevels; ++l) {
+            const NSUInteger w = (layout->_width >> l) ? (layout->_width >> l) : 1u;
+            const NSUInteger h = (layout->_height >> l) ? (layout->_height >> l) : 1u;
+            [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                   mipmapLevel:l
+                         slice:s
+                     withBytes:base + s * layout->_sliceStrideBytes + layout->_levelOffset[l]
+                   bytesPerRow:(NSUInteger)layout->_levelRowBytes[l]
+                 bytesPerImage:(NSUInteger)layout->_levelSliceBytes[l]];
+        }
+    }
+    if (deallocator) deallocator((void *)bytes, length);
+    return tex;
+}
+
 - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes
                                      length:(NSUInteger)length
                                  descriptor:(MTLTextureDescriptor *)desc
@@ -41120,6 +41167,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         (unsigned long)(desc ? desc.width : 0),
                         (unsigned long)(desc ? desc.height : 0));
         return nil;
+    }
+    uint32_t blockW = 1u, blockH = 1u, blockBytes = 0u;
+    if (nm_v2_texture_layout_block_metrics(desc.pixelFormat, &blockW, &blockH, &blockBytes) &&
+        (blockW > 1u || blockH > 1u)) {
+        return [self _newBlockTextureCopyingLayoutBytes:bytes
+                                                 length:length
+                                             descriptor:desc
+                                            deallocator:deallocator];
     }
     const BOOL wantRo =
         ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0);

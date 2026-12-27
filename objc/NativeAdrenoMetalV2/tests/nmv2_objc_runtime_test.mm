@@ -553,6 +553,54 @@ static void test_bytes_no_copy_unaligned_and_odd_length(id<MTLDevice> dev) {
     printf("PASS: bytesNoCopy accepts unaligned pointers and non-page-multiple lengths\n");
 }
 
+// CoreAnimation hands app snapshots (ASTC, no row size) to -newTextureWithBytesNoCopy:length:descriptor:
+// deallocator:. The bytes are either this device's MTLTextureLayout order or, when the writer had no Metal
+// device, plain tight rows; both must give the same picture although 305 blocks * 16 is not 64-byte aligned.
+static void test_astc_snapshot_no_copy_tight_rows(id<MTLDevice> dev) {
+    const NSUInteger w = 1220, h = 2712, row = 305 * 16, rows = 678, tight = row * rows;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_4x4_LDR
+                                                                                 width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    std::vector<uint8_t> linear(tight);
+    for (size_t i = 0; i < linear.size(); ++i) linear[i] = (uint8_t)(i * 31u + (i >> 8) * 7u + (i >> 16));
+    typedef id (*NewLayout)(id, SEL, MTLTextureDescriptor *, BOOL) NS_RETURNS_RETAINED;
+    id layout = ((NewLayout)objc_msgSend)(dev, sel_registerName("newTextureLayoutWithDescriptor:isHeapOrBufferBacked:"),
+                                          d, NO);
+    assert(layout != nil);
+    const NSUInteger size = ((NSUInteger (*)(id, SEL))objc_msgSend)(layout, sel_registerName("size"));
+    assert(size >= tight);
+    const size_t mapped = (size + 16383u) & ~(size_t)16383u;
+    void *pages = nullptr;
+    assert(posix_memalign(&pages, 16384, mapped) == 0 && pages != nullptr);
+    typedef id (*NewTexture)(id, SEL, void *, NSUInteger, MTLTextureDescriptor *, void (^)(void *, NSUInteger))
+        NS_RETURNS_RETAINED;
+    SEL noCopy = sel_registerName("newTextureWithBytesNoCopy:length:descriptor:deallocator:");
+    for (int viaLayout = 0; viaLayout < 2; ++viaLayout) {
+        memset(pages, 0, mapped);
+        if (viaLayout) {
+            ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger, NSUInteger, void *, NSUInteger, NSUInteger,
+                       MTLRegion))objc_msgSend)(
+                layout,
+                sel_registerName("copyFromLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:"
+                                 "toTextureMemory:textureSlice:textureLevel:textureRegion:"),
+                linear.data(), 0, row, 0, pages, 0, 0, MTLRegionMake2D(0, 0, w, h));
+        } else {
+            memcpy(pages, linear.data(), tight);
+        }
+        __block int calls = 0;
+        id<MTLTexture> tex = ((NewTexture)objc_msgSend)(dev, noCopy, pages, mapped, d, ^(void *, NSUInteger) {
+            calls += 1;
+        });
+        assert(tex != nil && tex.width == w && tex.height == h && calls == 1);
+        std::vector<uint8_t> back(tight);
+        [tex getBytes:back.data() bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        assert(memcmp(back.data(), linear.data(), tight) == 0);
+    }
+    assert(((NewTexture)objc_msgSend)(dev, noCopy, pages, tight - 16, d, nil) == nil);
+    free(pages);
+    printf("PASS: ASTC snapshot without a row size keeps its tight rows\n");
+}
+
 // Sub-rect copies between private (UBWC) textures -- glyph/image atlas updates -- must not fail the command
 // buffer.
 static void test_tiled_subrect_texture_copy(id<MTLDevice> dev) {
@@ -5792,6 +5840,7 @@ int main() {
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
         NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
+        NMV2_RUN_TEST(test_astc_snapshot_no_copy_tight_rows, dev);
         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
