@@ -1500,11 +1500,28 @@ static os_log_t nm_v2_os_log(void) {
 // 0x8000|a<<7|b as two characters of it (48 rows of 95 characters, shared by all processes). Sent once each from a background queue,
 // because a message is some 50 round trips.
 static std::atomic<mach_port_t> gNmV2RefusalService{MACH_PORT_NULL};
+// The file trace-steps in the driver's bundle turns the test images' extra rows on (NMV2WallpaperTrace.h, nm_v2_time_msl_settings).
+static bool nm_v2_trace_steps(void) {
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+    static bool sOn = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class device = objc_getClass("NativeAdrenoMetalDevice");
+        NSString *res = device ? [NSBundle bundleForClass:device].resourcePath : nil;
+        NSString *mark = res ? [res stringByAppendingPathComponent:@"trace-steps"] : nil;
+        sOn = mark && access(mark.fileSystemRepresentation, R_OK) == 0;
+    });
+    return sOn;
+#else
+    return false;
+#endif
+}
 static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = false) {
 #if TARGET_OS_IPHONE
-    constexpr uint32_t kMaxPerProcess = 6u;
+    constexpr uint32_t kMostRows = 24u;
+    const uint32_t kMaxPerProcess = nm_v2_trace_steps() ? kMostRows : 6u;
     static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
-    static uint32_t sSeen[kMaxPerProcess];
+    static uint32_t sSeen[kMostRows];
     static uint32_t sCount = 0;
     const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
     if (service == MACH_PORT_NULL || !strncmp(msg, "SPI-", 4)) return;
@@ -1517,10 +1534,12 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
     uint32_t h = 2166136261u; // FNV-1a over what is sent; it also picks the row
     for (const char *c = line; *c; ++c) h = (h ^ (uint8_t)*c) * 16777619u;
     bool fresh = false;
+    uint32_t row = h % 48u;
     os_unfair_lock_lock(&sLock);
     bool seen = false;
     for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
     if (!seen && sCount < kMaxPerProcess) {
+        if (nm_v2_trace_steps()) row = ((prog && !strcmp(prog, "SpringBoard") ? 0u : 24u) + sCount) % 48u; // many rows: none on another
         sSeen[sCount++] = h;
         fresh = true;
     }
@@ -1535,13 +1554,20 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
                 (void)IOServiceClose(c);
             }
         };
-        send(0xC000u | (h % 48u));
+        send(0xC000u | row);
         for (const char *c = text.UTF8String; c && *c; c += c[1] ? 2 : 1) {
             send(0x8000u | ((uint32_t)(c[0] & 0x7f) << 7) | (uint32_t)(c[1] & 0x7f));
         }
     };
-    if (beforeReturning) write();
-    else dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), write);
+    // One at a time: the accelerator adds characters to the row started last.
+    static dispatch_queue_t sQueue = nil;
+    static dispatch_once_t sQueueOnce;
+    dispatch_once(&sQueueOnce, ^{
+        sQueue = dispatch_queue_create("NativeAdrenoMetal.rows",
+                                       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    if (beforeReturning) dispatch_sync(sQueue, write);
+    else dispatch_async(sQueue, write);
 #else
     (void)msg;
     (void)beforeReturning;
@@ -1596,6 +1622,28 @@ struct NMV2WebStep {
         snprintf(line, sizeof(line), "%s %s %llu ms", what, ok ? "made" : "nil",
                  (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000ull));
         nm_v2_kernel_note_refusal(line, true);
+    }
+};
+
+// Test images: how long WebKit's GPU process spent in all source libraries and all render pipelines, told at 8 and at 32 of each.
+struct NMV2WebTotal {
+    const char *what;
+    uint64_t start;
+    explicit NMV2WebTotal(const char *name) : what(name), start(0) {
+        if (nm_v2_is_webkit_gpu() && nm_v2_trace_steps()) start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+    ~NMV2WebTotal() {
+        if (!start) return;
+        static std::atomic<uint64_t> sNs[2];
+        static std::atomic<uint32_t> sCount[2];
+        const unsigned kind = what[0] == 'p' ? 1u : 0u;
+        const uint64_t spent = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        const uint64_t ns = sNs[kind].fetch_add(spent, std::memory_order_relaxed) + spent;
+        const uint32_t count = sCount[kind].fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (count != 8u && count != 32u) return;
+        char line[64];
+        snprintf(line, sizeof(line), "%u %s took %llu ms", count, what, (unsigned long long)(ns / 1000000ull));
+        nm_v2_kernel_note_refusal(line);
     }
 };
 
@@ -42592,10 +42640,77 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     return nil;
 }
 
+#if NM_V2_HAS_AIR_COMPILER
+// kaud60: WebKit's GPU process stayed at 99% for a minute compiling the WebGL aquarium. iOS ships metal_stdlib prebuilt for Metal 1.1,
+// 2.0, 3.2, 4.0 and 4.1 only (GPUCompiler.framework, prebuilt_implicit_modules), and any other settings make the compiler parse it all.
+// In a test image (trace-steps) the same tiny shader is compiled once per set of settings, a minute after the first real one, and the
+// times go to the boot log; so do the running totals of the real libraries and pipelines.
+static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) {
+#if TARGET_OS_IPHONE
+    static std::atomic<bool> sDone{false};
+    if (!args || !argsWithoutCache || !nm_v2_is_webkit_gpu() || !nm_v2_trace_steps() || sDone.exchange(true)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char line[96];
+        const char *text = argsWithoutCache.UTF8String ?: "";
+        const size_t length = strlen(text);
+        for (size_t at = 0, part = 0; at < length && part < 3; at += 60, ++part) {
+            snprintf(line, sizeof(line), "args%zu %.60s", part, text + at);
+            nm_v2_kernel_note_refusal(line, true);
+        }
+        NSString *dir = nm_v2_msl_modules_cache_dir();
+        snprintf(line, sizeof(line), "module dir %.60s", dir.length ? dir.fileSystemRepresentation : "none");
+        nm_v2_kernel_note_refusal(line, true);
+        static const char kPrebuilt[] = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/lib/clang/32023/"
+                                        "include/metal/prebuilt_implicit_modules/1MX7XRXRU9IGO/monolithic_metal.pcm";
+        const int fd = open(kPrebuilt, O_RDONLY | O_CLOEXEC);
+        snprintf(line, sizeof(line), "prebuilt open %d", fd >= 0 ? 0 : errno);
+        if (fd >= 0) (void)close(fd);
+        nm_v2_kernel_note_refusal(line, true);
+        auto withVersion = ^NSString *(NSString *version) {
+            NSMutableArray<NSString *> *words = [[argsWithoutCache componentsSeparatedByString:@" "] mutableCopy];
+            for (NSUInteger i = 0; i < words.count; ++i) {
+                if ([words[i] hasPrefix:@"-std="]) words[i] = [@"-std=" stringByAppendingString:version];
+            }
+            return [words componentsJoinedByString:@" "];
+        };
+        struct Try {const char *name; NSString *args;};
+        const Try tries[] = {
+            {"as now", args}, {"as now again", args}, {"no cache dir", argsWithoutCache},
+            {"4.1", withVersion(@"metal4.1")}, {"4.0", withVersion(@"metal4.0")}, {"3.2", withVersion(@"metal3.2")},
+            {"plain 4.1", @"--driver-mode=metal -x metal -std=metal4.1 -ffast-math"},
+            {"mode 4.1", @"--driver-mode=metal -x metal -std=metal4.1 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast"},
+        };
+        static const char kSource[] = "#include <metal_stdlib>\nusing namespace metal;\n"
+                                      "fragment float4 f(float4 p [[position]]) {return float4(sin(p.x));}\n";
+        for (const Try &t : tries) {
+            const char *options = t.args.UTF8String ?: "";
+            const uint64_t sourceBytes = ((uint64_t)sizeof(kSource) + 3ULL) & ~3ULL, optionBytes = (uint64_t)strlen(options) + 1ULL;
+            std::vector<uint8_t> request((size_t)(16ULL + sourceBytes + optionBytes), 0u);
+            memcpy(request.data(), &sourceBytes, 8);
+            memcpy(request.data() + 8, &optionBytes, 8);
+            memcpy(request.data() + 16, kSource, sizeof(kSource));
+            memcpy(request.data() + 16 + sourceBytes, options, (size_t)optionBytes);
+            NSString *warnings = nil, *failure = nil;
+            const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            NSData *made = nm_v2_mtlcompiler_codegen(13u, request, &warnings, &failure);
+            snprintf(line, sizeof(line), "msl %s: %llu ms %.40s", t.name,
+                     (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000ull),
+                     made.length ? "ok" : (failure.UTF8String ?: "nil"));
+            nm_v2_kernel_note_refusal(line, true);
+        }
+    });
+#else
+    (void)args;
+    (void)argsWithoutCache;
+#endif
+}
+#endif
+
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source
                                options:(MTLCompileOptions *)options
                                  error:(NSError **)error {
     static std::atomic<bool> sTold{false};
+    NMV2WebTotal total("libraries");
     NMV2WebStep step("source library", sTold, true);
     id<MTLLibrary> made = [self _nmV2LibraryWithSource:source options:options error:error];
     if (made) gNmV2WebSourceLibraries.fetch_add(1u, std::memory_order_relaxed);
@@ -42620,6 +42735,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     if (srcUtf8 && srcUtf8.length > 0) {
         NSString *cacheKeyArgs = nil;
         NSString *compileArgs = nm_v2_msl_compile_args(options, source, &cacheKeyArgs);
+        nm_v2_time_msl_settings(compileArgs, cacheKeyArgs);
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
@@ -44315,6 +44431,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                              error:(NSError **)error {
     static std::atomic<bool> sTold{false};
     NMV2WebStep step("pipeline", sTold, gNmV2WebSourceLibraries.load(std::memory_order_relaxed) != 0u);
+    NMV2WebTotal total("pipelines");
     id<MTLRenderPipelineState> made = [self _nmV2RenderPipelineStateWithDescriptor:descriptor error:error];
     step.done(made != nil);
     return made;
@@ -46352,6 +46469,7 @@ static Class nm_v2_metal_device_class(void) {
 #include "NMV2ScanoutServer.h"
 #include "NMV2CompositorYCbCr.h"
 #include "NMV2SpringBoardShape.h"
+#include "NMV2WallpaperTrace.h"
 
 @implementation NativeAdrenoMetalDevice
 
@@ -46422,6 +46540,7 @@ static Class nm_v2_metal_device_class(void) {
         nm_v2_kernel_note_refusal(on ? "video colours: compositor shader on" : "video colours: compositor shader NOT set");
     });
     nm_v2_sbshape::deviceCreated(state->_acceleratorPort);
+    nm_v2_wallpaper::deviceCreated();
 #endif
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
