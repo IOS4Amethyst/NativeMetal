@@ -205,7 +205,6 @@ static void sendLine(const char *line) {
 static void pinAllCurtains(void);
 
 static void reportTick(unsigned tick) {
-    dispatch_async(dispatch_get_main_queue(), ^{pinAllCurtains();});
     if (tick % 3) {
         const bool names = tick % 3 == 2;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -222,10 +221,23 @@ static void reportTick(unsigned tick) {
 }
 
 static void reportLater(void) {
-    for (int64_t seconds : {1, 5, 12})
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{pinAllCurtains();});
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
                    ^{reportTick(0);});
+}
+
+static void pinAgain(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        pinAllCurtains();
+        pinAgain();
+    });
+}
+
+static void startPinning(void) {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    for (int64_t seconds : {1, 5, 12, 20})
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{pinAllCurtains();});
+    pinAgain();
 }
 
 static void rememberFrame(CGRect in, CGRect out) {
@@ -434,7 +446,12 @@ static void installCornerHooks(void) {
 __attribute__((constructor)) static void installAtLoad(void) {
     installCornerHooks();
     const char *prog = getprogname();
-    if (prog && !strcmp(prog, "SpringBoard")) installHooks();
+    if (prog && !strcmp(prog, "SpringBoard")) {
+        installHooks();
+        // Not only from deviceCreated: kaud51-53 showed the stock curtain next to the hooked island, and no driver row from
+        // SpringBoard. The curtain gets its frame before this bundle loads, so without these walks it stays at the D94 place.
+        if (gInstalled.load(std::memory_order_acquire)) startPinning();
+    }
 }
 
 // The device's creation: the accelerator connection exists, so SpringBoard can report.
@@ -442,6 +459,7 @@ static void deviceCreated(mach_port_t service) {
     const char *prog = getprogname();
     if (!prog || strcmp(prog, "SpringBoard")) return;
     installHooks();
+    startPinning();
     mach_port_t expected = MACH_PORT_NULL;
     if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) reportLater();
 }

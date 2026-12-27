@@ -119,6 +119,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <execinfo.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <ptrauth.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -38038,6 +38039,31 @@ static inline Class nm_v2_device_superclass(void) {
     return devCls ? class_getSuperclass(devCls) : Nil;
 }
 
+#if !TARGET_OS_OSX
+// RenderBox (SwiftUI's renderer) counts supportsFamily: up from Apple1 and, from Apple3 on, gives its layers two of Apple's
+// two-plane formats: 542 (RB::ColorMode::pixel_format, '_RB4' surfaces) and 550 (RB::ColorMode::layer_format). The Adreno has
+// neither, so those textures were nil and widgets lost what the layers held. At Apple2 it takes BGRA8 and RGBA16Float and
+// keeps everything else it does on an Apple GPU. QuartzCore and the poster extensions still hear Apple3.
+static BOOL nm_v2_address_in_renderbox(const void *returnAddress) {
+    static std::atomic<uintptr_t> sText{0};
+    static std::atomic<unsigned long> sTextSize{0};
+    unsigned long size = sTextSize.load(std::memory_order_acquire);
+    if (size == 0) {
+        Class device = objc_getClass("RBDevice"); // nil until the process loads RenderBox: look again next time
+        Dl_info info{};
+        if (!device || !dladdr((__bridge const void *)device, &info) || !info.dli_fbase) return NO;
+        unsigned long found = 0;
+        const uint8_t *text = getsegmentdata(reinterpret_cast<const struct mach_header_64 *>(info.dli_fbase), "__TEXT", &found);
+        if (!text || found == 0) return NO;
+        sText.store(reinterpret_cast<uintptr_t>(text), std::memory_order_relaxed);
+        sTextSize.store(found, std::memory_order_release);
+        size = found;
+    }
+    return reinterpret_cast<uintptr_t>(ptrauth_strip(returnAddress, ptrauth_key_return_address)) -
+               sText.load(std::memory_order_relaxed) < size;
+}
+#endif
+
 @implementation NMV2DeviceMethods
 
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -38629,8 +38655,9 @@ static inline Class nm_v2_device_superclass(void) {
         // extensions require Apple1..3.
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2:
-        case MTLGPUFamilyApple3:
             return YES;
+        case MTLGPUFamilyApple3:
+            return !nm_v2_address_in_renderbox(__builtin_extract_return_addr(__builtin_return_address(0)));
 #else
         case MTLGPUFamilyApple3: {
             // In WindowServer, QuartzCore's `CA::OGL::new_metal_context` checks `supportsFamily:Apple3`
