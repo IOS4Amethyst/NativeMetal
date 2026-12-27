@@ -1516,35 +1516,8 @@ static bool nm_v2_trace_steps(void) {
     return false;
 #endif
 }
-static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = false) {
 #if TARGET_OS_IPHONE
-    constexpr uint32_t kMostRows = 24u;
-    const uint32_t kMaxPerProcess = nm_v2_trace_steps() ? kMostRows : 6u;
-    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
-    static uint32_t sSeen[kMostRows];
-    static uint32_t sCount = 0;
-    const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
-    if (service == MACH_PORT_NULL || !strncmp(msg, "SPI-", 4)) return;
-    static const char kLongName[] = "newTextureWithDescriptor:";
-    if (!strncmp(msg, kLongName, sizeof(kLongName) - 1)) msg += sizeof(kLongName) - 1;
-    char line[96];
-    const char *prog = getprogname();
-    const int n = snprintf(line, sizeof(line), "%.16s: %s", prog ? prog : "?", msg);
-    if (n <= 0) return;
-    uint32_t h = 2166136261u; // FNV-1a over what is sent; it also picks the row
-    for (const char *c = line; *c; ++c) h = (h ^ (uint8_t)*c) * 16777619u;
-    bool fresh = false;
-    uint32_t row = h % 48u;
-    os_unfair_lock_lock(&sLock);
-    bool seen = false;
-    for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
-    if (!seen && sCount < kMaxPerProcess) {
-        if (nm_v2_trace_steps()) row = ((prog && !strcmp(prog, "SpringBoard") ? 0u : 24u) + sCount) % 48u; // many rows: none on another
-        sSeen[sCount++] = h;
-        fresh = true;
-    }
-    os_unfair_lock_unlock(&sLock);
-    if (!fresh) return;
+static void nm_v2_send_row(mach_port_t service, uint32_t row, const char *line, bool beforeReturning) {
     NSString *text = [NSString stringWithUTF8String:line];
     if (!text) return;
     dispatch_block_t write = ^{
@@ -1568,11 +1541,59 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
     });
     if (beforeReturning) dispatch_sync(sQueue, write);
     else dispatch_async(sQueue, write);
+}
+#endif
+static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = false) {
+#if TARGET_OS_IPHONE
+    constexpr uint32_t kMostRows = 24u;
+    const char *prog = getprogname();
+    const bool springBoard = prog && !strcmp(prog, "SpringBoard");
+    // In a test image SpringBoard has rows 0..15, nm_v2_profile_row 16..23 and the others 24..47.
+    const uint32_t kMaxPerProcess = !nm_v2_trace_steps() ? 6u : springBoard ? 16u : kMostRows;
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static uint32_t sSeen[kMostRows];
+    static uint32_t sCount = 0;
+    const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
+    if (service == MACH_PORT_NULL || !strncmp(msg, "SPI-", 4)) return;
+    static const char kLongName[] = "newTextureWithDescriptor:";
+    if (!strncmp(msg, kLongName, sizeof(kLongName) - 1)) msg += sizeof(kLongName) - 1;
+    char line[96];
+    const int n = snprintf(line, sizeof(line), "%.16s: %s", prog ? prog : "?", msg);
+    if (n <= 0) return;
+    uint32_t h = 2166136261u; // FNV-1a over what is sent; it also picks the row
+    for (const char *c = line; *c; ++c) h = (h ^ (uint8_t)*c) * 16777619u;
+    bool fresh = false;
+    uint32_t row = h % 48u;
+    os_unfair_lock_lock(&sLock);
+    bool seen = false;
+    for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
+    if (!seen && sCount < kMaxPerProcess) {
+        if (nm_v2_trace_steps()) row = ((springBoard ? 0u : 24u) + sCount) % 48u; // many rows: none on another
+        sSeen[sCount++] = h;
+        fresh = true;
+    }
+    os_unfair_lock_unlock(&sLock);
+    if (!fresh) return;
+    nm_v2_send_row(service, row, line, beforeReturning);
 #else
     (void)msg;
     (void)beforeReturning;
 #endif
 }
+
+#if TARGET_OS_IPHONE
+// Rows of the GPU pass timing (pass_rows in the Rust part explains them): WebKit's GPU process and the compositor in test images. The
+// rows are used again and again; the boot log keeps every change.
+extern "C" void nm_v2_profile_row(uint32_t index, const char *text) {
+    const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
+    if (service == MACH_PORT_NULL || !text || index >= 4u) return;
+    const char *prog = getprogname();
+    const bool compositor = prog && !strcmp(prog, "backboardd");
+    char line[96];
+    snprintf(line, sizeof(line), "%s%u %s", compositor ? "gpu-bb" : "gpu-web", index, text);
+    nm_v2_send_row(service, (compositor ? 20u : 16u) + index, line, false);
+}
+#endif
 
 // MediaRemoteUI stops when MediaCoreUI's Metal context is nil. Its steps are told as they succeed, so the missing row names the one
 // that did not. SpringBoard is told too: kaud54 showed it look the plugin up and then no row from it at all.
@@ -1812,6 +1833,9 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     uint32_t fgPrio = 1u, bgPrio = 3u;
     nm_v2_default_gpu_priorities_for_chip(isCompositor, chipId, &fgPrio, &bgPrio);
     (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
+#if TARGET_OS_IPHONE
+    if ((isCompositor || nm_v2_is_webkit_gpu()) && nm_v2_trace_steps()) nm_v2_profile_rows_enable();
+#endif
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {

@@ -10536,6 +10536,8 @@ fn batch_commit_impl(
                 } else {
                     prof_on && has_work && sub_idx >= 30 && (sub_idx % 40) == 0
                 };
+                #[cfg(target_os = "ios")]
+                let prof_sample_hit = prof_sample_hit || (total_rp >= 1 && pass_rows::wanted());
                 if prof_sample_hit || trigger_hit {
                     prof_from_trigger = trigger_hit;
                     let need_prof_alloc = match g.profile_ts_bo {
@@ -12058,6 +12060,12 @@ fn batch_commit_impl(
                     } else {
                         0.0
                     };
+                    #[cfg(target_os = "ios")]
+                    if pass_rows::ON.load(std::sync::atomic::Ordering::Relaxed) {
+                        drop(g2);
+                        pass_rows::report(&entries, total_us, sum_gaps, [prof_plan_us, prof_ser_us, prof_emit_us, prof_submit_us], &to_us);
+                        return NM_V2_OK;
+                    }
                     let sum_passes = sum_rp_gmem + sum_rp_sys + sum_cs + sum_cs_ind + sum_blit;
                     let mut report = String::with_capacity(4096);
                     use std::fmt::Write as _;
@@ -20210,6 +20218,173 @@ mod tests {
     }
 }
 
+
+#[cfg(all(target_os = "ios", not(test), not(feature = "host-mock")))]
+mod pass_rows {
+    //! Test images on iOS: every 8 seconds the GPU time of four submits that draw, as short rows for the boot log (the host
+    //! writes them: `nm_v2_profile_row`). A sampled submit is waited for, and the GPU idles between its passes, so it is slower
+    //! than the others.
+    use super::NmPm4PassProfileEntry;
+    use std::fmt::Write as _;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn nm_v2_profile_row(index: u32, text: *const core::ffi::c_char);
+    }
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    const SAMPLES: u32 = 4;
+    const ROWS: usize = 4;
+    struct Window {
+        next: Option<Instant>,
+        begun: u32,
+        /// When the sample now on the GPU was begun: the timestamps have one buffer, so there is one sample at a time.
+        busy: Option<Instant>,
+        ended: Option<Instant>,
+        submits: u32,
+        per_second: f64,
+        sum_us: f64,
+        heaviest_us: f64,
+        rows: Vec<String>,
+    }
+    static WINDOW: Mutex<Window> =
+        Mutex::new(Window {
+            next: None,
+            begun: 0,
+            busy: None,
+            ended: None,
+            submits: 0,
+            per_second: 0.0,
+            sum_us: 0.0,
+            heaviest_us: -1.0,
+            rows: Vec::new(),
+        });
+
+    /// Whether to time this submit. Called for submits that have a render pass.
+    pub fn wanted() -> bool {
+        if !ON.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut w) = WINDOW.try_lock() else { return false };
+        let now = Instant::now();
+        w.submits += 1;
+        if w.busy.is_some_and(|t| now < t + Duration::from_secs(1)) {
+            return false;
+        }
+        if w.begun >= SAMPLES {
+            if w.next.is_some_and(|t| now < t) {
+                return false;
+            }
+            w.per_second = w.ended.map_or(0.0, |t| w.submits as f64 / (now - t).as_secs_f64().max(0.001));
+            w.begun = 0;
+            w.sum_us = 0.0;
+            w.heaviest_us = -1.0;
+            w.rows.clear();
+        }
+        if w.next.is_none() {
+            // Not the first drawing of a process.
+            w.next = Some(now + Duration::from_secs(8));
+            w.begun = SAMPLES;
+            return false;
+        }
+        w.begun += 1;
+        w.busy = Some(now);
+        if w.begun == SAMPLES {
+            w.next = Some(now + Duration::from_secs(8));
+        }
+        true
+    }
+
+    /// `cpu_us`: plan, serialize, emit, submit.
+    pub fn report(entries: &[NmPm4PassProfileEntry], total_us: f64, gaps_us: f64, cpu_us: [u64; 4], us_of: &dyn Fn(u32, u32) -> f64) {
+        let send = {
+            let Ok(mut w) = WINDOW.lock() else { return };
+            w.busy = None;
+            w.sum_us += total_us;
+            if total_us > w.heaviest_us {
+                w.heaviest_us = total_us;
+                w.rows = rows(entries, total_us, gaps_us, cpu_us, us_of);
+            }
+            if w.begun < SAMPLES {
+                return;
+            }
+            w.ended = Some(Instant::now());
+            w.submits = 0;
+            let (sum, per_second) = (w.sum_us, w.per_second);
+            if let Some(first) = w.rows.first_mut() {
+                let _ = write!(first, " all{:.1} s{:.0}", sum / 1000.0, per_second);
+            }
+            core::mem::take(&mut w.rows)
+        };
+        for (i, row) in send.iter().enumerate() {
+            if let Ok(text) = std::ffi::CString::new(row.as_str()) {
+                unsafe { nm_v2_profile_row(i as u32, text.as_ptr()) };
+            }
+        }
+    }
+
+    /// Row 0: ms of the submit, of its tile passes, direct passes, compute, copies and the gaps between them; passes, draws; CPU us;
+    /// `report` adds ms of all four submits and drawing submits per second before them. Then its slowest passes: T tiles (v: visibility pass) or D direct, z: LRZ, size, samples,
+    /// tiles, draws, colour and depth (format, U compressed, T tiled, N linear, L loaded, S stored), fragment registers/length, us.
+    fn rows(e: &[NmPm4PassProfileEntry], total_us: f64, gaps_us: f64, cpu: [u64; 4], us_of: &dyn Fn(u32, u32) -> f64) -> Vec<String> {
+        let mut ms = [0.0f64; 4];
+        let (mut draws, mut passes) = (0u32, 0u32);
+        let mut order: Vec<(f64, &NmPm4PassProfileEntry)> = Vec::new();
+        for p in e {
+            let kind = match p.kind {
+                1 | 6 => 0,
+                2 => 1,
+                3 | 5 => 2,
+                4 => 3,
+                _ => continue,
+            };
+            let us = us_of(p.ts_start_slot, p.ts_end_slot);
+            ms[kind] += us / 1000.0;
+            if p.kind <= 2 {
+                draws += p.draws as u32;
+                passes += 1;
+            }
+            order.push((us, p));
+        }
+        order.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out = vec![format!(
+            "g{:.1} t{:.1} d{:.1} c{:.1} b{:.1} i{:.1} p{} n{} cpu{}/{}/{}/{}",
+            total_us / 1000.0, ms[0], ms[1], ms[2], ms[3], gaps_us / 1000.0, passes, draws, cpu[0], cpu[1], cpu[2], cpu[3]
+        )];
+        for (us, p) in order.iter().take(ROWS - 1) {
+            let f = p.flags;
+            let is = |bit: u32, text: &'static str| if f & (1 << bit) != 0 { text } else { "" };
+            out.push(match p.kind {
+                1 | 2 => {
+                    let lay = if f & 8 != 0 { "U" } else if f & 16 != 0 { "T" } else { "N" };
+                    let depth = if f & 4 != 0 {
+                        format!(" z{}{}{}{}", p.ds_fmt, if f & 32 != 0 { "U" } else { "T" }, is(6, "L"), is(7, "S"))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}{}{} {}x{}x{} t{} n{} m{} c{}{}{}{}{} f{}/{} {:.0}us",
+                        if p.kind == 1 { "T" } else { "D" }, is(0, "v"), is(1, "z"), p.width, p.height, 1u32 << ((f >> 13) & 3),
+                        p.tiles, p.draws, p.mrt, p.c0_fmt, lay, is(8, "L"), is(9, "S"), depth,
+                        p.fs_stats & 0x3f, (p.fs_stats >> 17) & 0xff, us
+                    )
+                }
+                3 | 5 => format!("C {}x{}x{} group {} {:.0}us", p.width, p.height, p.draws, p.c0_fmt, us),
+                6 => format!("V {}x{} t{} {:.0}us", p.width, p.height, p.tiles, us),
+                _ => format!("B{} {}x{} {:.0}us", p.c0_fmt, p.width, p.height, us),
+            });
+        }
+        out
+    }
+}
+
+/// Turns the rows of `pass_rows` on (test images on iOS; nothing elsewhere).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_profile_rows_enable() {
+    #[cfg(all(target_os = "ios", not(test), not(feature = "host-mock")))]
+    pass_rows::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// NATIVE_METAL_PROFILE_CTRS=1: capture A7xx SP/TP/UCHE perf counters alongside pass profiling.
 #[allow(dead_code)]

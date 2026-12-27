@@ -221,7 +221,7 @@ typedef struct NmPm4PassProfileEntry {
     uint16_t draws;
     uint16_t mrt;
     uint16_t tiles;
-    uint16_t flags;       /* bit0=vsc, bit1=lrz, bit2=has_ds, bit3=c0_ubwc, bit4=c0_tiled, bit5=ds_ubwc, bit6=ds_load, bit7=ds_store, bit8=c0_load, bit9=c0_store */
+    uint16_t flags;       /* bit0=vsc, bit1=lrz, bit2=has_ds, bit3=c0_ubwc, bit4=c0_tiled, bit5=ds_ubwc, bit6=ds_load, bit7=ds_store, bit8=c0_load, bit9=c0_store, bits13..14=log2(samples) */
     uint16_t c0_fmt;
     uint16_t ds_fmt;
     uint32_t ts_start_slot;

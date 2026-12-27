@@ -485,6 +485,7 @@ uint16_t pack_rp_prof_flags(const NmRenderPassBeginPayload &rp, bool vsc, bool l
         if (c0.load_action == NM_LOAD_ACTION_LOAD) f |= (1u << 8);
         if (c0.store_action == NM_STORE_ACTION_STORE) f |= (1u << 9);
     }
+    f |= (rp.sample_count >= 8u ? 3u : rp.sample_count >= 4u ? 2u : rp.sample_count >= 2u ? 1u : 0u) << 13; // log2 of the samples
     return f;
 }
 std::atomic<uint64_t> g_vsc_diag_pipes{0};

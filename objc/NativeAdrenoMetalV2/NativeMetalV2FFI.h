@@ -1179,6 +1179,9 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
                                       uint32_t import_seed_count,
                                       uint64_t *out_fence_value);
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
+/* Test images on iOS: every 8 s the GPU time of a few submits and of their slowest passes, given to nm_v2_profile_row (the host's). */
+void nm_v2_profile_rows_enable(void);
+void nm_v2_profile_row(uint32_t index, const char *text);
 
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
 uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
