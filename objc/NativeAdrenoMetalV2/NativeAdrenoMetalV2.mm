@@ -42665,9 +42665,54 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
 }
 
 #if NM_V2_HAS_AIR_COMPILER
+#if TARGET_OS_IPHONE
+static std::vector<uint8_t> nm_v2_msl_request(NSData *source, const char *options) {
+    const uint64_t sourceBytes = ((uint64_t)source.length + 1ULL + 3ULL) & ~3ULL, optionBytes = (uint64_t)strlen(options) + 1ULL;
+    std::vector<uint8_t> request((size_t)(16ULL + sourceBytes + optionBytes), 0u);
+    memcpy(request.data(), &sourceBytes, 8);
+    memcpy(request.data() + 8, &optionBytes, 8);
+    memcpy(request.data() + 16, source.bytes, source.length);
+    memcpy(request.data() + 16 + sourceBytes, options, (size_t)optionBytes);
+    return request;
+}
+// The compiler turns modules on, and with them the metal_stdlib that iOS ships prebuilt (GPUCompiler.framework,
+// prebuilt_implicit_modules), only when it is given -fmodules-cache-path. Without it all of metal_stdlib is parsed again for every
+// library: 2.7 s each in WebKit's GPU process, whose sandbox has no folder we may write (kaud61). So name a folder that need not be
+// writable: a prebuilt module is only read. Settings without a prebuilt module cannot be built there; nil then, and the caller
+// compiles as before. Settings that failed here and compile without modules are not tried again.
+static NSData *nm_v2_codegen_with_prebuilt_stdlib(NSData *source, NSString *args, NSString **outWarnings) {
+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
+    static NSMutableSet<NSString *> *sRefused = nil;
+    NSString *tmp = NSTemporaryDirectory();
+    if (!args || !tmp.length || [args containsString:@"-fmodules-cache-path="] || ![args hasPrefix:@"--driver-mode=metal"]) return nil;
+    os_unfair_lock_lock(&sLock);
+    if (!sRefused) sRefused = [NSMutableSet set];
+    const bool refused = [sRefused containsObject:args];
+    os_unfair_lock_unlock(&sLock);
+    if (refused) return nil;
+    NSString *dir = [tmp stringByAppendingPathComponent:@"NativeAdrenoMetalV2-msl-modules"];
+    NSString *withModules = [NSString stringWithFormat:@"%@ %@", args,
+                             nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:dir])];
+    NSString *failure = nil;
+    NSData *made = nm_v2_mtlcompiler_codegen(13u, nm_v2_msl_request(source, withModules.UTF8String ?: ""), outWarnings, &failure);
+    if (made) return made;
+    if (outWarnings) *outWarnings = nil;
+    // The source itself may be wrong: only settings that fail for an empty shader are refused.
+    NSData *empty = [@"#include <metal_stdlib>\n" dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *unused = nil;
+    if (!nm_v2_mtlcompiler_codegen(13u, nm_v2_msl_request(empty, withModules.UTF8String ?: ""), &unused, &unused)) {
+        os_unfair_lock_lock(&sLock);
+        [sRefused addObject:args];
+        os_unfair_lock_unlock(&sLock);
+        nm_v2_oslog_err("no prebuilt metal_stdlib: %.60s", failure.UTF8String ?: "nil");
+    }
+    return nil;
+}
+#endif
+
 // kaud60: WebKit's GPU process stayed at 99% for a minute compiling the WebGL aquarium. iOS ships metal_stdlib prebuilt for Metal 1.1,
-// 2.0, 3.2, 4.0 and 4.1 only (GPUCompiler.framework, prebuilt_implicit_modules), and any other settings make the compiler parse it all.
-// In a test image (trace-steps) the same tiny shader is compiled once per set of settings, a minute after the first real one, and the
+// 2.0, 3.2, 4.0 and 4.1 only (GPUCompiler.framework, prebuilt_implicit_modules), see nm_v2_codegen_with_prebuilt_stdlib.
+// In a test image (trace-steps) the same tiny shader is compiled with and without them, a minute after the first real one, and the
 // times go to the boot log; so do the running totals of the real libraries and pipelines.
 static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) {
 #if TARGET_OS_IPHONE
@@ -42697,26 +42742,19 @@ static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) 
             }
             return [words componentsJoinedByString:@" "];
         };
-        struct Try {const char *name; NSString *args;};
+        struct Try {const char *name; NSString *args; bool prebuilt;};
         const Try tries[] = {
-            {"as now", args}, {"as now again", args}, {"no cache dir", argsWithoutCache},
-            {"4.1", withVersion(@"metal4.1")}, {"4.0", withVersion(@"metal4.0")}, {"3.2", withVersion(@"metal3.2")},
-            {"plain 4.1", @"--driver-mode=metal -x metal -std=metal4.1 -ffast-math"},
-            {"mode 4.1", @"--driver-mode=metal -x metal -std=metal4.1 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast"},
+            {"prebuilt", argsWithoutCache, true}, {"prebuilt again", argsWithoutCache, true}, {"parsed", argsWithoutCache, false},
+            {"prebuilt 3.2", withVersion(@"metal3.2"), true}, {"prebuilt 3.1", withVersion(@"metal3.1"), true},
         };
         static const char kSource[] = "#include <metal_stdlib>\nusing namespace metal;\n"
                                       "fragment float4 f(float4 p [[position]]) {return float4(sin(p.x));}\n";
         for (const Try &t : tries) {
-            const char *options = t.args.UTF8String ?: "";
-            const uint64_t sourceBytes = ((uint64_t)sizeof(kSource) + 3ULL) & ~3ULL, optionBytes = (uint64_t)strlen(options) + 1ULL;
-            std::vector<uint8_t> request((size_t)(16ULL + sourceBytes + optionBytes), 0u);
-            memcpy(request.data(), &sourceBytes, 8);
-            memcpy(request.data() + 8, &optionBytes, 8);
-            memcpy(request.data() + 16, kSource, sizeof(kSource));
-            memcpy(request.data() + 16 + sourceBytes, options, (size_t)optionBytes);
+            NSData *source = [NSData dataWithBytes:kSource length:sizeof(kSource) - 1u];
             NSString *warnings = nil, *failure = nil;
             const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            NSData *made = nm_v2_mtlcompiler_codegen(13u, request, &warnings, &failure);
+            NSData *made = t.prebuilt ? nm_v2_codegen_with_prebuilt_stdlib(source, t.args, &warnings)
+                : nm_v2_mtlcompiler_codegen(13u, nm_v2_msl_request(source, t.args.UTF8String ?: ""), &warnings, &failure);
             snprintf(line, sizeof(line), "msl %s: %llu ms %.40s", t.name,
                      (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000ull),
                      made.length ? "ok" : (failure.UTF8String ?: "nil"));
@@ -42826,8 +42864,10 @@ static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) 
         if (!sPcmReady.load(std::memory_order_acquire)) {
             NSString *modDir = nm_v2_msl_modules_cache_dir();
             if (modDir.length == 0) {
-                sPcmReady.store(true, std::memory_order_release);
-                metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+#if TARGET_OS_IPHONE
+                metallib = nm_v2_codegen_with_prebuilt_stdlib(srcUtf8, compileArgs, &warnings);
+#endif
+                if (!metallib) metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
             } else {
                 NSString *tsPath = [modDir stringByAppendingPathComponent:@"modules.timestamp"];
                 if (access(tsPath.fileSystemRepresentation, R_OK) == 0) {
