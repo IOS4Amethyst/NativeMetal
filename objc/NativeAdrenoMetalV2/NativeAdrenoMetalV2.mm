@@ -38073,6 +38073,29 @@ static BOOL nm_v2_address_in_renderbox(const void *returnAddress) {
     return reinterpret_cast<uintptr_t>(ptrauth_strip(returnAddress, ptrauth_key_return_address)) -
                sText.load(std::memory_order_relaxed) < size;
 }
+
+// WebGL 2: iOS 27's ANGLE answers rx::DisplayMtl::getMaxSupportedESVersion() with supportsFamily:Apple4 ? 3.0 : 2.0, so Safari
+// had no "webgl2" at all. OpenGL ES 3.0 needs none of Apple4's tile hardware. ANGLE asks for Apple4 in three more places (two
+// features and one cap) and those must keep hearing NO, so the question is told by what the caller does with the answer: the
+// four instructions after the call pick 0x200 or 0x300.
+static BOOL nm_v2_angle_asks_for_es3(const void *returnAddress) {
+#if defined(__arm64__)
+    if (!nm_v2_is_webkit_gpu()) return NO;
+    static const uint32_t kPickVersion[4] = {
+        0x7100001fu, // cmp  w0, #0
+        0x52804008u, // mov  w8, #0x200
+        0x52806009u, // mov  w9, #0x300
+        0x1a881120u, // csel w0, w9, w8, ne
+    };
+    if (memcmp(ptrauth_strip(returnAddress, ptrauth_key_return_address), kPickVersion, sizeof(kPickVersion)) != 0) return NO;
+    static std::atomic<bool> sTold{false};
+    if (!sTold.exchange(true, std::memory_order_relaxed)) nm_v2_kernel_note_refusal("WebGL 2 offered", true);
+    return YES;
+#else
+    (void)returnAddress;
+    return NO;
+#endif
+}
 #endif
 
 @implementation NMV2DeviceMethods
@@ -38669,6 +38692,8 @@ static BOOL nm_v2_address_in_renderbox(const void *returnAddress) {
             return YES;
         case MTLGPUFamilyApple3:
             return !nm_v2_address_in_renderbox(__builtin_extract_return_addr(__builtin_return_address(0)));
+        case MTLGPUFamilyApple4:
+            return nm_v2_angle_asks_for_es3(__builtin_extract_return_addr(__builtin_return_address(0)));
 #else
         case MTLGPUFamilyApple3: {
             // In WindowServer, QuartzCore's `CA::OGL::new_metal_context` checks `supportsFamily:Apple3`
