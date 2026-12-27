@@ -1549,12 +1549,12 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
 }
 
 // MediaRemoteUI stops when MediaCoreUI's Metal context is nil. Its steps are told as they succeed, so the missing row names the one
-// that did not.
+// that did not. SpringBoard is told too: kaud54 showed it look the plugin up and then no row from it at all.
 static void nm_v2_trace_media_ui(const char *step) {
 #if TARGET_OS_IPHONE
     static const bool sMediaUI = []() {
         const char *prog = getprogname();
-        return prog && !strcmp(prog, "MediaRemoteUI");
+        return prog && (!strcmp(prog, "MediaRemoteUI") || !strcmp(prog, "SpringBoard"));
     }();
     if (sMediaUI) nm_v2_kernel_note_refusal(step, true);
 #else
@@ -46291,6 +46291,7 @@ static Class nm_v2_metal_device_class(void) {
         (void)IOObjectRetain(port); // kept for the process's life: a message may be sent after the device is gone
     }
 #endif
+    nm_v2_trace_media_ui("device begins");
     if (!nm_check_publish_marker()) {
         nm_v2_kernel_note_refusal("no device: publish marker not readable", true);
         return nil;

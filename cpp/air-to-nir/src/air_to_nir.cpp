@@ -8167,7 +8167,12 @@ private:
             return true;
         }
         if ((starts_with(op, "air.sqrt.") || starts_with(op, "llvm.sqrt.")) && a0()) {
-            out.ssa = nir_fsqrt(&b_, a0());
+            nir_def *x = a0();
+            // A fast-math half square root of a value just below zero (an extended range colour channel) is a NaN here and
+            // turns the whole pixel black once it goes through a colour matrix (iOS 27's celosia::fragmentShader wallpaper).
+            // Fast math leaves that case undefined, so take zero. Values of zero and above are unchanged.
+            if (x->bit_size == 16u && b_.fp_math_ctrl == nir_fp_fast_math) x = nir_fmax(&b_, x, nir_imm_floatN_t(&b_, 0.0, 16));
+            out.ssa = nir_fsqrt(&b_, x);
             return true;
         }
         if (starts_with(op, "air.rsqrt.") && a0()) {
