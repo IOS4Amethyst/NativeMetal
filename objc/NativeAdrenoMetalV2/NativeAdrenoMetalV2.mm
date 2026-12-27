@@ -2694,6 +2694,13 @@ static bool nm_v2_bootarg_set(const char *token) {
     return nm_v2_bootarg_token(args, token) != nullptr;
 }
 
+// `nm-lrz=0` turns the low-resolution depth test off in every process, for telling a wrong LRZ
+// buffer (missing blocks where shapes overlap) from other causes without another driver build. It
+// runs at load, before the emitter and the FFI read the variable.
+__attribute__((constructor)) static void nm_v2_init_lrz_from_bootargs(void) {
+    if (nm_v2_bootarg_set("nm-lrz=0")) setenv("NATIVE_METAL_DISABLE_LRZ", "1", 0);
+}
+
 static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
 static std::atomic<uint64_t> gNmCaLastAskNs{0};
 static void (*gNmCaSetDebugOption)(unsigned, bool) = nullptr;

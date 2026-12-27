@@ -4369,23 +4369,34 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     if (w == 0u || h == 0u) {
         return NM_EMIT_OK;
     }
-    // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
+    // Exact Mesa fdl6_lrz_layout_init & fdl6_lrz_get_fc_size (1x, 1 layer).
     const uint32_t blk_w = (w + 7u) / 8u;
     const uint32_t blk_h = (h + 7u) / 8u;
     const uint32_t nbx = (blk_w + 15u) / 16u;
     const uint32_t nby = (blk_h + 3u) / 4u;
     const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
-    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
+    // fd_lrzfc_layout<A7XX>: 1 KiB fast-clear parts, 0x1800 bytes in all; <A8XX>: 2 KiB, 0x4000.
+    const uint32_t lrz_fc_limit = NM_PM4_IS_GEN8 ? 2048u : 1024u;
+    const uint64_t lrz_fc_total = NM_PM4_IS_GEN8 ? 0x4000ULL : 0x1800ULL;
+    if (lrz_fc_bytes == 0u || lrz_fc_bytes > lrz_fc_limit) {
         return NM_EMIT_OK;
     }
+#if NM_PM4_IS_GEN8
+    // fdl6_lrz_layout_init<A8XX>, 1x: the A8XX stores LRZ per slice in blocks of 8x16 LRZ tiles. The
+    // A810 has one slice, whose block covers 64x128 pixels, and its row must be a multiple of 64 tiles
+    // (a 1220 pixel wide pass needs 192, where the A7XX rule below gives 160).
+    const uint32_t lrz_pitch = (((w + 63u) / 64u) * 8u + 63u) & ~63u;
+    const uint32_t lrz_height = ((h + 127u) / 128u) * 16u;
+#else
     const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
     const uint32_t lrz_height = (blk_h + 31u) & ~31u;
+#endif
     if (((lrz_height - 1u) >> 14u) != 0u) {
         return NM_EMIT_OK;
     }
     const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
     const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
-    const uint64_t lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
+    const uint64_t lrz_total_size = lrz_dbl_size + lrz_fc_total;
     if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
         return NM_EMIT_OK;
     }
@@ -4402,6 +4413,11 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     const auto lrz_dinfo = GRAS_LRZ_DEPTH_BUFFER_INFO(NM_PM4_CHIP, .depth_format = dfmt);
     const auto lrz_cb = GRAS_LRZ_CB_CNTL(
         NM_PM4_CHIP, .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));
+#if NM_PM4_IS_GEN8
+    // One slice, so the slice is the whole layer (tu6_emit_lrz_buffer<A8XX>).
+    const auto lrz_slice = GRAS_LRZ_BUFFER_SLICE_PITCH(
+        NM_PM4_CHIP, .gras_lrz_buffer_slice_pitch = static_cast<uint32_t>(lrz_layer_size));
+#endif
 
     const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
         {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
@@ -4411,6 +4427,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
         {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},
         {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},
         {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},
+#if NM_PM4_IS_GEN8
+        {lrz_slice.reg, static_cast<uint32_t>(lrz_slice.value)},
+#endif
     };
     NmEmitStatus st = writer.emit_context_reg_bunch(lrz_buf_crb, sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]));
     if (st != NM_EMIT_OK) return st;

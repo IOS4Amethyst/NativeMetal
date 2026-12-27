@@ -16735,6 +16735,7 @@ int main(int argc, char **argv) {
             return lrz;
         };
 
+        uint32_t emit_chip = NM_ADRENO740_CHIP_ID;
         auto emit_rp = [&](const NmRenderPassBeginPayload &rp, uint32_t draw_cnt, bool bind_pso,
                            bool emit_vp, bool z_test, bool z_write, NmPm4LrzTracker *lrz,
                            int ov, NmPm4PassEmitStats &out_st) -> std::vector<uint32_t> {
@@ -16855,7 +16856,7 @@ int main(int argc, char **argv) {
             cfg.max_bo_refs_per_ib = 256u;
             cfg.max_relocs_per_ib = 1024u;
             cfg.max_segments = 128u;
-            cfg.chip_id = NM_ADRENO740_CHIP_ID;
+            cfg.chip_id = emit_chip;
             cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
             cfg.lrz_scratch_va = 0x00000001D0000000ULL;
             cfg.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 512u * 1024u;
@@ -16940,6 +16941,30 @@ int main(int argc, char **argv) {
         assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
         assert(has_lrz_enable(w1));
         assert(lrz.slots[0].valid == 1u && lrz.slots[0].prev_dir == 1u);
+
+        // The A810 (Gen8) lays its LRZ buffer out in 64x128 pixel blocks with a row of a multiple of 64
+        // tiles, and has a slice pitch. A 200x384 pass: 4 blocks -> 32 -> 64 tiles by 3 * 16 rows.
+        {
+            auto lrz_a810 = make_tracker();
+            NmRenderPassBeginPayload rp_small = rp_zpre;
+            rp_small.render_width = 200u;
+            NmPm4PassEmitStats st_a810{};
+            emit_chip = NM_ADRENO810_CHIP_ID;
+            const auto w_a810 = emit_rp(rp_small, 2u, true, false, true, true, &lrz_a810, 1, st_a810);
+            emit_chip = NM_ADRENO740_CHIP_ID;
+            assert(has_lrz_enable(w_a810));
+            const uint32_t layer = 64u * 48u * 2u;
+            const uint64_t buf = lrz_a810.slots[0].lrz_buf_va;
+            uint32_t pitch = 0u, slice = 0u, fc_lo = 0u;
+            for (const auto &[reg, val] : extract_reg_writes(w_a810.data(), static_cast<uint32_t>(w_a810.size()))) {
+                if (reg == 0x8108u) pitch = val;
+                if (reg == 0x8110u) slice = val;
+                if (reg == REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE) fc_lo = val;
+            }
+            assert(pitch == ((128u >> 6u) | ((layer >> 8u) << 10u)));
+            assert(slice == layer);
+            assert(fc_lo == static_cast<uint32_t>(buf + 2ULL * layer));
+        }
 
         // Pass 2: 512x384 HDR lighting (RG11B10F UBWC + depth LOAD+DONT_CARE, z_write=0) ->
         // routes to SYSMEM, hits cross-pass SYS+LRZ, and PRESERVES slot 0 (read-only depth)!
