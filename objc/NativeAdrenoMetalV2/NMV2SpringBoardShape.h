@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 @protocol NMV2RectShape
 - (instancetype)initWithRect:(CGRect)rect;
@@ -209,6 +210,7 @@ static void collectCurtains(void) {    // main queue
 constexpr unsigned kFoundLines = 7;    // the count, four bars, two dots
 static char gFound[kFoundLines][64];
 static std::atomic<unsigned> gFoundUsed{0};
+static std::atomic<unsigned> gDotsSeen{0};    // main queue writes
 
 static const char *shortName(id layer) {
     if (!layer) return "-";
@@ -270,6 +272,7 @@ static void collectPills(void) {    // main queue
     }
     snprintf(gFound[0], sizeof gFound[0], "SBQ w%u l%u c%d p%u o%u", count, total, limit ? 1 : 0, bars, dots);
     gFoundUsed.store(line, std::memory_order_release);
+    gDotsSeen.store(dots, std::memory_order_release);
 }
 
 static void report(void) {
@@ -309,10 +312,12 @@ static void sendLine(const char *line) {
 // walk on the main queue; sending stays off it.
 static void pinAllCurtains(void);
 static void reportRound(void);
+static std::atomic<bool> gStepping{false};    // runStep
 
 static void reportLine(unsigned index) {    // utility queue
     const unsigned found = gFoundUsed.load(std::memory_order_acquire);
-    if (index == 0) report();
+    if (gStepping.load()) {}    // the row belongs to the steps (runStep)
+    else if (index == 0) report();
     else if (index == 1 && gViewLineReady.load(std::memory_order_acquire)) sendLine(gViewLine);
     else if (index == 2 && gCurtainLineReady.load(std::memory_order_acquire)) sendLine(gCurtainLine);
     else if (index >= 3 && index - 3 < found) sendLine(gFound[index - 3]);
@@ -469,6 +474,84 @@ static void pinCurtainsSoon(void) {
     });
 }
 
+// Test images only (file island-steps beside the driver's binary): which of SpringBoard's own pieces is the black bar? From when a
+// recording's dot shows (more than the one dot view that is always there), each candidate is hidden for 6 s and shown again for 4 s, so the
+// person sees at which step the bar goes. The log gets "SBT <step> on <1: it was there>". A bar that stays through all of them is not
+// SpringBoard's. Runs again for the next recording.
+constexpr unsigned kSteps = 7;
+static id field(id object, const char *name) {
+    Ivar v = object ? class_getInstanceVariable(object_getClass(object), name) : nullptr;
+    return v ? object_getIvar(object, v) : nil;
+}
+static id candidate(unsigned step, unsigned part) {    // main queue
+    id controller = (__bridge id)gController.load(std::memory_order_relaxed);
+    id host = field(controller, "_curtainViewHoster");
+    const Class hostClass = objc_getClass("SBSystemApertureCurtainViewController");
+    if (host && object_getClass(host) != hostClass) host = nil;    // its fields are read by name
+    switch (step) {
+    case 1: return part ? nil : field(host, "_systemApertureViewControllerPortalView");
+    case 2: return part ? nil : controllerCurtain(1);
+    case 3: return part ? nil : controllerCurtain(0);
+    case 4: return field(host, part ? "_highLevelSubBackgroundParent" : "_highLevelBackgroundParent");
+    case 5: return field(controller, part ? "_containerSubBackgroundParent" : "_containerBackgroundParent");
+    case 6: return part ? nil : field(controller, "_containerParent");
+    case 7: return part || !host ? nil : ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(host, sel_registerName("view")), sel_registerName("window"));
+    default: return nil;
+    }
+}
+static void setLayerHidden(id view, BOOL hidden) {
+    id layer = view ? ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer")) : nil;
+    if (layer) ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setHidden:"), hidden);
+}
+static bool layerHidden(id view) {
+    id layer = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
+    return layer && ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isHidden"));
+}
+static void waitForRecording(void);
+static void runStep(unsigned step) {    // main queue
+    if (step > kSteps) {
+        gStepping.store(false);
+        waitForRecording();
+        return;
+    }
+    id first = candidate(step, 0), second = candidate(step, 1);
+    if (first && layerHidden(first)) first = nil;    // iOS hides it already: leave that alone
+    if (second && layerHidden(second)) second = nil;
+    setLayerHidden(first, YES);
+    setLayerHidden(second, YES);
+    char line[64];
+    snprintf(line, sizeof line, "SBT %u on %d%d", step, first ? 1 : 0, second ? 1 : 0);
+    NSString *text = [NSString stringWithUTF8String:line];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{sendLine([text UTF8String]);});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        setLayerHidden(first, NO);
+        setLayerHidden(second, NO);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(step + 1);});
+    });
+}
+static void waitForRecording(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        static bool ended = true;
+        collectPills();
+        const bool recording = gDotsSeen.load(std::memory_order_acquire) > 1;
+        if (!recording) ended = true;
+        if (!recording || !ended) {waitForRecording(); return;}
+        ended = false;
+        gStepping.store(true);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(1);});
+    });
+}
+static bool stepsWanted(void) {
+    Dl_info info = {};
+    if (!dladdr((const void *)&gStepping, &info) || !info.dli_fname) return false;
+    char path[1024];
+    snprintf(path, sizeof path, "%s", info.dli_fname);
+    char *slash = strrchr(path, '/');
+    if (!slash || (size_t)(slash - path) + sizeof "/island-steps" > sizeof path) return false;
+    strcpy(slash, "/island-steps");
+    return access(path, R_OK) == 0;
+}
+
 // Main queue: every curtain in every window (internal ones too) is pinned; the walk is bounded, per window.
 static void pinAllCurtains(void) {
     pinControllerCurtains();
@@ -621,7 +704,11 @@ static void deviceCreated(mach_port_t service) {
     installHooks();
     startPinning();
     mach_port_t expected = MACH_PORT_NULL;
-    if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) reportLater();
+    if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) {
+        reportLater();
+        if (stepsWanted())
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{waitForRecording();});
+    }
 }
 
 }  // namespace nm_v2_sbshape
