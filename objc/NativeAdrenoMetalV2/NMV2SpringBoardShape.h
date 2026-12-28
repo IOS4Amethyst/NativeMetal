@@ -168,6 +168,58 @@ static void collectViews(void) {    // main queue
 
 static void sendLine(const char *line);
 
+// kaud90 photo: while an app records, a stock-size black pill (about 94 x 36 pt at y 13) with the orange dot shows below the hole although
+// the views above are all on it. This line names what is there: every visible layer in any window that is 70..150 pt wide, 28..48 pt high
+// and in the top 30 pt, by its class (its view's when it has one) without "SBSystemAperture", e.g. "SBP 7 _GainMapView156,13,94,36".
+static char gPillLine[64];
+static std::atomic<bool> gPillLineReady{false};
+
+static void collectPills(void) {    // main queue
+    Class windowClass = objc_getClass("UIWindow");
+    if (!windowClass) return;
+    using IdFn = id (*)(id, SEL);
+    using RectFn = CGRect (*)(id, SEL);
+    using ConvFn = CGRect (*)(id, SEL, CGRect, id);
+    using BoolFn = BOOL (*)(id, SEL);
+    using FloatFn = float (*)(id, SEL);
+    NSArray *windows = ((NSArray * (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(
+        windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, YES);
+    char names[64] = "", last[64] = "";
+    size_t used = 0;
+    unsigned found = 0, seen = 0;
+    id stack[128];
+    for (id window in windows) {
+        unsigned depth = 0;
+        stack[depth++] = ((IdFn)objc_msgSend)(window, sel_registerName("layer"));
+        while (depth && seen < 4000) {
+            id layer = stack[--depth];
+            ++seen;
+            if (((BoolFn)objc_msgSend)(layer, sel_registerName("isHidden")) || ((FloatFn)objc_msgSend)(layer, sel_registerName("opacity")) <= 0.01f) continue;
+            const CGRect b = ((RectFn)objc_msgSend)(layer, sel_registerName("bounds"));
+            if (b.size.width >= 70 && b.size.width <= 150 && b.size.height >= 28 && b.size.height <= 48) {
+                const CGRect r = ((ConvFn)objc_msgSend)(layer, sel_registerName("convertRect:toLayer:"), b, nil);
+                id owner = ((IdFn)objc_msgSend)(layer, sel_registerName("delegate"));
+                const char *name = object_getClassName(owner ? owner : layer);
+                if (const char *cut = strstr(name, "SBSystemAperture")) name = cut + strlen("SBSystemAperture");
+                if (r.origin.y >= 0 && r.origin.y < 30) {
+                    char one[64];
+                    snprintf(one, sizeof one, " %.24s%d,%d,%d,%d", name, (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height);
+                    ++found;
+                    if (strcmp(one, last)) {
+                        const int n = snprintf(names + used, sizeof names - used, "%s", one);
+                        used = n < 0 || used + (size_t)n >= sizeof names ? sizeof names - 1 : used + (size_t)n;
+                        snprintf(last, sizeof last, "%s", one);
+                    }
+                }
+            }
+            NSArray *subs = (NSArray *)((IdFn)objc_msgSend)(layer, sel_registerName("sublayers"));
+            for (NSUInteger i = [subs count]; i > 0 && depth < 128; --i) stack[depth++] = [subs objectAtIndex:i - 1];
+        }
+    }
+    snprintf(gPillLine, sizeof gPillLine, "SBP %u%s", found, names);
+    gPillLineReady.store(true, std::memory_order_release);
+}
+
 static void report(void) {
     // The kernel keeps 63 characters per process: hooks, frame calls, then per distinct pair the bounds' y and height (whole points)
     // and the frame's y (tenths of a point), e.g. "SBS h31 f40 0,904:23 -41,904:23".
@@ -200,11 +252,23 @@ static void sendLine(const char *line) {
     for (const char *p = line; *p; ++p) send(0x7000u | (uint8_t)*p);
 }
 
-// The counters at 20 s, then every 30 s the on-screen views and the counters in turn, for the whole session (the lock screen and
+// The counters at 20 s, then every 10 s the pills (collectPills) and, in turn, the on-screen views or the counters, for the whole session (the lock screen and
 // apps both matter; the log samples the row periodically). Collecting is a short walk on the main queue; sending stays off it.
 static void pinAllCurtains(void);
 
 static void reportTick(unsigned tick) {
+    if (tick & 1) {     // every second line, so a recording of 20 s has one
+        dispatch_async(dispatch_get_main_queue(), ^{
+            collectPills();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                if (gPillLineReady.load(std::memory_order_acquire)) sendLine(gPillLine);
+            });
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                       ^{reportTick(tick + 1);});
+        return;
+    }
+    tick /= 2;
     if (tick % 3) {
         const bool names = tick % 3 == 2;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -216,8 +280,8 @@ static void reportTick(unsigned tick) {
     } else {
         report();
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                   ^{reportTick(tick + 1);});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                   ^{reportTick(tick * 2 + 1);});
 }
 
 static void reportLater(void) {
