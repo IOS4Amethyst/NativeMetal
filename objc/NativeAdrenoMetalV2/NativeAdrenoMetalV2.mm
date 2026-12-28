@@ -1648,23 +1648,31 @@ struct NMV2WebStep {
 };
 
 // Test images: how long WebKit's GPU process spent in all source libraries and all render pipelines, told at 8 and at 32 of each.
+// For libraries also Apple's compiler alone (the rest is our translation) and the CPU time (the rest is waiting).
+static std::atomic<uint64_t> gNmV2WebCodegenNs{0};
 struct NMV2WebTotal {
     const char *what;
     uint64_t start;
+    uint64_t cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     explicit NMV2WebTotal(const char *name) : what(name), start(0) {
         if (nm_v2_is_webkit_gpu() && nm_v2_trace_steps()) start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     }
     ~NMV2WebTotal() {
         if (!start) return;
         static std::atomic<uint64_t> sNs[2];
+        static std::atomic<uint64_t> sCpuNs[2];
         static std::atomic<uint32_t> sCount[2];
         const unsigned kind = what[0] == 'p' ? 1u : 0u;
         const uint64_t spent = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
         const uint64_t ns = sNs[kind].fetch_add(spent, std::memory_order_relaxed) + spent;
+        const uint64_t cpuSpent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart;
+        const uint64_t cpuNs = sCpuNs[kind].fetch_add(cpuSpent, std::memory_order_relaxed) + cpuSpent;
         const uint32_t count = sCount[kind].fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (count != 8u && count != 32u) return;
-        char line[64];
-        snprintf(line, sizeof(line), "%u %s took %llu ms", count, what, (unsigned long long)(ns / 1000000ull));
+        char line[80];
+        snprintf(line, sizeof(line), "%u %s took %llu ms, cpu %llu, codegen %llu", count, what, (unsigned long long)(ns / 1000000ull),
+                 (unsigned long long)(cpuNs / 1000000ull),
+                 (unsigned long long)(kind ? 0ull : gNmV2WebCodegenNs.load(std::memory_order_relaxed) / 1000000ull));
         nm_v2_kernel_note_refusal(line);
     }
 };
@@ -42861,6 +42869,7 @@ static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) 
         // parallel workers do not collide on LLVM LockFileManager polling for monolithic_metal.pcm.
         static std::atomic<bool> sPcmReady{false};
         static std::mutex sPcmInitLock;
+        const uint64_t codegenStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NSData *metallib = nil;
         if (!sPcmReady.load(std::memory_order_acquire)) {
             NSString *modDir = nm_v2_msl_modules_cache_dir();
@@ -42888,6 +42897,7 @@ static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) 
         } else {
             metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
         }
+        gNmV2WebCodegenNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - codegenStart, std::memory_order_relaxed);
         if (metallib && metallib.length >= 4u) {
             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
             if (lib) {
