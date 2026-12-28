@@ -2779,6 +2779,9 @@ __attribute__((constructor)) static void nm_v2_init_lrz_from_bootargs(void) {
     if (nm_v2_bootarg_set("nm-lrz=0")) setenv("NATIVE_METAL_DISABLE_LRZ", "1", 0);
     // Adreno 810 tiled drawing (off by default).
     if (nm_v2_bootarg_set("nm-gmem=1")) setenv("NM_A810_GMEM", "1", 0);
+    // The compositor's encoder knows how much each pass paints and picks the direct ones itself (_dropHiddenDraws).
+    const char *prog = getprogname(), *cover = getenv("NM_V2_COVER");
+    if (prog && !strcmp(prog, "backboardd") && !(cover && cover[0] == '0')) setenv("NM_A810_GMEM_BY_AREA", "1", 0);
 }
 
 static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
@@ -11936,6 +11939,15 @@ static inline bool nm_v2_cover_on(void) {
     static const bool sOn = []() {
         const char *prog = getprogname(), *e = getenv("NM_V2_COVER");
         return prog && !strcmp(prog, "backboardd") && !(e && e[0] == '0');
+    }();
+    return sOn;
+}
+
+// Adreno 810 with tiles on: the compositor's passes are drawn directly unless they paint enough (nm_v2_cover::tilesPay).
+static inline bool nm_v2_tiles_by_area(void) {
+    static const bool sOn = []() {
+        const char *tiles = getenv("NM_A810_GMEM"), *area = getenv("NM_A810_GMEM_BY_AREA");
+        return tiles && !strcmp(tiles, "1") && area && !strcmp(area, "1") && nm_v2_cover_on();
     }();
     return sOn;
 }
@@ -36667,10 +36679,23 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
 }
 
 - (void)_dropHiddenDraws {
+    static std::atomic<uint64_t> sTiles{0}, sDirect{0};
     uint32_t places[nm_v2_cover::kMaxDraws];
     uint64_t pixels = 0u;
+    const uint32_t recorded = nm_v2_batch_pass_draw_count(_cmdBuf->_batch);
     const uint32_t found = nm_v2_cover::hiddenDraws(_coverDraws.data(), (uint32_t)_coverDraws.size(), places, &pixels);
     const uint32_t dropped = found ? nm_v2_batch_drop_pass_draws(_cmdBuf->_batch, places, found) : 0u;
+    if (nm_v2_tiles_by_area()) {
+        // Every draw has to be known, or the number of draws decides.
+        bool tiles = recorded - dropped >= 4u;
+        if (_coverUnread == 0u && _coverDraws.size() == recorded) {
+            const nm_v2_cover::Painted painted =
+                nm_v2_cover::paintedPixels(_coverDraws.data(), (uint32_t)_coverDraws.size(), places, dropped == found ? found : 0u);
+            tiles = nm_v2_cover::tilesPay(painted, _renderWidth, _renderHeight);
+        }
+        if (!tiles) (void)nm_v2_batch_set_pass_direct(_cmdBuf->_batch);
+        (tiles ? sTiles : sDirect).fetch_add(1u, std::memory_order_relaxed);
+    }
 #if TARGET_OS_IPHONE
     if (nm_v2_trace_steps()) {
         static std::atomic<uint64_t> sPasses{0}, sDraws{0}, sDropped{0}, sPixels{0}, sUnread{0}, sNext{0};
@@ -36685,8 +36710,9 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
         if (service != MACH_PORT_NULL && now >= next &&
             sNext.compare_exchange_strong(next, now + 8000000000ull, std::memory_order_relaxed)) {
             char line[96];
-            snprintf(line, sizeof(line), "cover %llu passes: %llu of %llu draws left out, %llu Mpx; %llu unread", (unsigned long long)passes,
-                     (unsigned long long)gone, (unsigned long long)draws, (unsigned long long)mega, (unsigned long long)unread);
+            snprintf(line, sizeof(line), "cover %llu: %llu/%llu left out, %llu Mpx, %llu unread; tiles %llu direct %llu", (unsigned long long)passes,
+                     (unsigned long long)gone, (unsigned long long)draws, (unsigned long long)mega, (unsigned long long)unread,
+                     (unsigned long long)sTiles.load(std::memory_order_relaxed), (unsigned long long)sDirect.load(std::memory_order_relaxed));
             nm_v2_send_row(service, 43u, line, false);
         }
     }
@@ -37412,6 +37438,7 @@ regularIndexed:
     _lastRecordedReadIbEnd = 0ULL;
     if (_cmdBuf && _cmdBuf->_batch) {
         if (!_coverDraws.empty()) [self _dropHiddenDraws];
+        else if (nm_v2_tiles_by_area() && nm_v2_batch_pass_draw_count(_cmdBuf->_batch) < 4u) (void)nm_v2_batch_set_pass_direct(_cmdBuf->_batch);
         const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];

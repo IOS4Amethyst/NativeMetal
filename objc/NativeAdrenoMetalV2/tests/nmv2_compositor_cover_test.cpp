@@ -97,6 +97,28 @@ int main() {
             CHECK(hiddenDraws(d, 2, out, &pixels) == (top == &strip ? 1u : 0u));
         }
     }
+    {   // How much a pass paints, and whether that is worth tiles.
+        Mesh full, small, strip;
+        quad(full, 0, 0, W, H); quad(small, 10, 10, 30, 20);
+        quad(strip, 0, 0, W, H); strip.i.clear(); strip.strip = true;
+        const uint64_t all = (uint64_t)W * H;
+        Draw d[4] = {make(full, true, 0), make(small, false, 1), make(strip, false, 2), make(full, false, 3)};
+        Painted p = paintedPixels(d, 2, nullptr, 0);
+        CHECK(p.opaque == all && p.blended >= 200 && p.blended <= 260);       // the edge pixels may count twice
+        CHECK(!tilesPay(p, W, H));                                            // one opaque layer: directly
+        p = paintedPixels(d, 3, nullptr, 0);
+        CHECK(p.opaque == all && p.blended >= all && tilesPay(p, W, H));      // the wallpaper under one blended layer
+        const uint32_t gone[1] = {2};
+        CHECK(!tilesPay(paintedPixels(d, 3, gone, 1), W, H));                 // hidden draws do not count
+        CHECK(!tilesPay(paintedPixels(d + 1, 1, nullptr, 0), W, H));
+        CHECK(!tilesPay(paintedPixels(d + 3, 1, nullptr, 0), W, H));          // one blended layer: directly
+        CHECK(tilesPay(paintedPixels(d + 2, 2, nullptr, 0), W, H));
+        d[3].clip = {0, 0, W, 10};
+        CHECK(paintedPixels(d + 3, 1, nullptr, 0).blended == 10ull * W);
+        d[3].first = INT32_MAX;                                               // unreadable: its clip rectangle
+        CHECK(paintedPixels(d + 3, 1, nullptr, 0).blended == 10ull * W);
+        CHECK(paintedPixels(d, 0, nullptr, 0).blended == 0);
+    }
     std::mt19937 rng(20261228);
     auto up = [&](int n) { return (int)(rng() % (unsigned)n); };
     uint64_t dropped = 0, total = 0;

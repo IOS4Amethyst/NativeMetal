@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Emits screen-sized passes like a compositor's (1220x2712 BGRA8, linear, 5120-byte rows): five blended layers over a
-//! loaded and over a cleared picture, and one single-draw pass. For checking Adreno 810 tiled drawing on the host.
+//! loaded and over a cleared picture, a single-draw pass and one of two draws (tiles only with NM_A810_GMEM_BY_AREA=1). For checking Adreno 810 tiled drawing on the host.
 
 use std::env;
 use std::fs;
@@ -129,7 +129,7 @@ fn main() {
         ps_sysval_regs: 0,
     };
 
-    for (load, draws) in [(LoadAction::Load, 5), (LoadAction::Clear, 5), (LoadAction::Load, 1)] {
+    for (load, draws) in [(LoadAction::Load, 5), (LoadAction::Clear, 5), (LoadAction::Load, 1), (LoadAction::Load, 2)] {
         plan.begin_render_pass_with_desc(
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {

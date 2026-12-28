@@ -5748,6 +5748,15 @@ pub extern "C" fn nm_v2_batch_drop_pass_draws(batch: *mut NmV2CommandBatch, plac
     unsafe { &*batch }.plan.lock().map_or(0, |mut p| p.drop_pass_draws(places))
 }
 
+/// Has the open render pass drawn directly to memory, never in tiles. Returns 0 when it cannot be.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_pass_direct(batch: *mut NmV2CommandBatch) -> u32 {
+    if batch.is_null() {
+        return 0;
+    }
+    unsafe { &*batch }.plan.lock().map_or(0, |mut p| u32::from(p.set_pass_direct()))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_end_render_pass(batch: *mut NmV2CommandBatch) -> i32 {
     guard_ffi(|| {

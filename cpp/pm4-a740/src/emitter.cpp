@@ -4179,7 +4179,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 #if NM_PM4_IS_GEN8
                         // A810 without binning: tiles pay off when several layers are blended over each other. One
                         // or two draws are as cheap in sysmem, and many draws would be replayed on every tile.
-                        if (facts.draws < (rp.colors[0].load_action == NM_LOAD_ACTION_LOAD ? 4u : 3u) || facts.draws > 48u || facts.fb_mask || facts.fb_barriers ||
+                        // The compositor's encoder has already weighed the painted area (NM_A810_GMEM_BY_AREA).
+                        static const bool sByArea = []() {
+                            const char *e = getenv("NM_A810_GMEM_BY_AREA");
+                            return e && e[0] == '1' && e[1] == '\0';
+                        }();
+                        const uint32_t least_draws = sByArea ? 2u : rp.colors[0].load_action == NM_LOAD_ACTION_LOAD ? 4u : 3u;
+                        if (facts.draws < least_draws || facts.draws > 48u || facts.fb_mask || facts.fb_barriers ||
                             facts.indirect || raster_order_feedback || pass_has_uav_writes ||
                             plan.total_tiles < 2u || plan.total_tiles > 64u) {
                             if (!can_fallback_to_sysmem(rp)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;

@@ -192,4 +192,35 @@ static inline uint32_t hiddenDraws(const Draw *draws, uint32_t n, uint32_t *ordi
     return found;
 }
 
+// Pixels that the draws other than `hidden` paint: opaque and blended ones apart. A draw that cannot be read counts with its whole
+// clip rectangle, so the sum is rather too large than too small.
+struct Painted { uint64_t opaque, blended; };
+static inline Painted paintedPixels(const Draw *draws, uint32_t n, const uint32_t *hidden, uint32_t hiddenCount) {
+    Painted sum = {0, 0};
+    for (uint32_t at = 0; at < n; ++at) {
+        const Draw &d = draws[at];
+        bool gone = false;
+        for (uint32_t k = 0; k < hiddenCount && !gone; ++k) gone = hidden[k] == d.ordinal;
+        if (gone) continue;
+        const uint32_t count = triangles(d);
+        uint64_t pixels = 0;
+        bool readable = d.stride >= 16 && d.count <= kMaxVertices * 4;
+        for (uint32_t k = 0; k < count && readable; ++k) {
+            Triangle t;
+            readable = triangle(d, k, &t);
+            if (readable) pixels += (uint64_t)intersect(outer(t), d.clip).area() / 2;
+        }
+        if (!readable) pixels = (uint64_t)d.clip.area();
+        (d.opaque ? sum.opaque : sum.blended) += pixels;
+    }
+    return sum;
+}
+
+// Whether tiles are the cheaper way on the Adreno 810. From kaud107 to kaud118, 1220x2712 BGRA8 at about 960 MHz, in ns per pixel:
+// directly 0.75 opaque and 1.25 blended; with tiles 0.35 for either, and 0.9 for loading and storing the picture (a tiled pass never
+// took less than 2.9 ms, so light passes became slower with tiles).
+static inline bool tilesPay(const Painted &p, uint32_t width, uint32_t height) {
+    return p.opaque * 4 + p.blended * 9 >= (uint64_t)width * height * 10;
+}
+
 }  // namespace nm_v2_cover

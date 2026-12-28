@@ -2727,6 +2727,22 @@ impl CommandPlan {
         gone.len() as u32
     }
 
+    /// Has the open render pass drawn directly to memory. Only colour passes without samples to resolve can be.
+    pub fn set_pass_direct(&mut self) -> bool {
+        if self.active_pass_id == 0 {
+            return false;
+        }
+        let Some(desc) = self.active_pass_desc.and_then(|at| self.arenas.pass_descs.get_mut(at as usize)) else { return false };
+        if desc.depth_stencil_attachment.is_some()
+            || desc.sample_count > 1
+            || desc.color_attachments.iter().any(|a| a.resolve_texture.is_some())
+        {
+            return false;
+        }
+        desc.render_mode = RenderMode::Sysmem;
+        true
+    }
+
     pub fn end_render_pass(&mut self) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
@@ -12191,6 +12207,30 @@ mod plan_arena_tests {
         let small = freeze_allocs(2, &mut warm);
         let large = freeze_allocs(12, &mut warm);
         assert_eq!(small, large, "freeze allocations must not grow with draw count");
+    }
+
+    #[test]
+    fn only_the_open_plain_pass_is_made_direct() {
+        let (_reg, t) = setup();
+        let mut plan = new_plan();
+        let color = [RenderPassAttachment {
+            texture: t.rt,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        assert!(!plan.set_pass_direct());
+        for samples in [1u32, 4, 1] {
+            plan.begin_render_pass_from_parts(&color, None, 256, 256, samples, RenderMode::Gmem, 0, 0, false, 0).unwrap();
+            if plan.arenas.pass_descs.len() < 3 {
+                assert_eq!(plan.set_pass_direct(), samples == 1);
+            }
+            plan.end_render_pass().unwrap();
+        }
+        assert!(!plan.set_pass_direct(), "no pass is open");
+        let modes: Vec<_> = plan.arenas.pass_descs.iter().map(|d| d.render_mode == RenderMode::Sysmem).collect();
+        assert_eq!(modes, [true, false, false]);
     }
 
     #[test]
