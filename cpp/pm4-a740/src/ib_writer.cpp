@@ -2827,11 +2827,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
 
 NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {
 #if NM_PM4_IS_GEN8
-    // A810 renders in sysmem only in this port; the GMEM layout is never selected.
-    if (gmem) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-    }
-    if (!already_both_threads && limits_.emit_ib1_preamble && last_vpc_attr_gmem_ == 0) {
+    const int8_t want_mode = gmem ? 1 : 0;
+    if (!already_both_threads && limits_.emit_ib1_preamble && last_vpc_attr_gmem_ == want_mode) {
         return NM_EMIT_OK;
     }
     NmEmitStatus st = NM_EMIT_OK;
@@ -2840,7 +2837,7 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
         st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
         if (st != NM_EMIT_OK) return st;
     }
-    const a8xx::SysmemCacheLayout l = a8xx::a810_sysmem_layout();
+    const a8xx::SysmemCacheLayout l = gmem ? a8xx::a810_gmem_layout() : a8xx::a810_sysmem_layout();
     const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(NM_PM4_CHIP, .vpc_attr_buf_gmem_size = l.vpc_attr_size);
     const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(NM_PM4_CHIP, .vpc_attr_buf_gmem_base = l.vpc_attr_offset);
     const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(NM_PM4_CHIP, .pc_attr_buf_gmem_size = l.vpc_attr_size);
@@ -2869,7 +2866,7 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
         st = emit_pkt7(CP_THREAD_CONTROL, &br_thr, 1);
         if (st != NM_EMIT_OK) return st;
     }
-    last_vpc_attr_gmem_ = 0;
+    last_vpc_attr_gmem_ = want_mode;
     return NM_EMIT_OK;
 #else
     if (!is_a750()) {

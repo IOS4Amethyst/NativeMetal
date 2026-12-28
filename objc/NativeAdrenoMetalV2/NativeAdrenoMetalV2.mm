@@ -2777,6 +2777,8 @@ static bool nm_v2_bootarg_set(const char *token) {
 // runs at load, before the emitter and the FFI read the variable.
 __attribute__((constructor)) static void nm_v2_init_lrz_from_bootargs(void) {
     if (nm_v2_bootarg_set("nm-lrz=0")) setenv("NATIVE_METAL_DISABLE_LRZ", "1", 0);
+    // Adreno 810 tiled drawing (off by default).
+    if (nm_v2_bootarg_set("nm-gmem=1")) setenv("NM_A810_GMEM", "1", 0);
 }
 
 static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};

@@ -12,11 +12,20 @@ use native_metal_schema::{
 /// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
 pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
 pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
+pub const ADRENO810_GMEM_USABLE_BYTES: u32 = 0x0008_0000; // 576 KiB - 48 KiB VPC buffers - 16 KiB color CCU
+
+/// Tiled drawing on the Adreno 810 is off unless `NM_A810_GMEM=1` (boot argument `nm-gmem=1`).
+pub fn a810_gmem_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NM_A810_GMEM").is_some_and(|v| v == "1"))
+}
 
 #[inline]
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
     if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
+    } else if chip_id == native_metal_schema::ADRENO810_CHIP_ID {
+        ADRENO810_GMEM_USABLE_BYTES
     } else {
         ADRENO740_GMEM_USABLE_BYTES
     }
@@ -1169,9 +1178,16 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
             reason: "gmem_disabled_by_batch_flag",
         };
     }
-    // Adreno 810 (Gen8): the PM4 emitter has no A8XX GMEM/binning path yet, so every pass on
-    // that chip is planned as sysmem up front instead of relying on the emitter's fallback.
-    if chip_id == native_metal_schema::ADRENO810_CHIP_ID {
+    // Adreno 810 (Gen8): tiles are opt-in (NM_A810_GMEM=1) and cover one single-sampled colour target without
+    // depth. The PM4 emitter makes the final choice from the draw count and falls back to sysmem.
+    let a810 = chip_id == native_metal_schema::ADRENO810_CHIP_ID;
+    if a810
+        && !(a810_gmem_enabled()
+            && attachments.len() == 1
+            && attachments[0].is_color
+            && resolves.is_empty()
+            && sample_count <= 1)
+    {
         return RenderModeDecision::Sysmem {
             reason: "a810_sysmem_only",
         };
@@ -1296,13 +1312,13 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     }
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
-    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+    let mut tile_align_w = if a810 { 32 } else { ADRENO740_TILE_ALIGN_W };
     let mut block_align_shift = 3u32;
     if min_cpp == 1 && (tile_align_w % 64) != 0 {
         tile_align_w *= 2;
         block_align_shift -= 1;
     }
-    let tile_align_h = ADRENO740_TILE_ALIGN_H;
+    let tile_align_h = if a810 { 16 } else { ADRENO740_TILE_ALIGN_H };
     let gmem_align = (1u32 << block_align_shift) * tile_align_w * tile_align_h;
     let mut gmem_blocks = gmem_usable_bytes_for_chip(chip_id) / gmem_align;
     let mut rem_cpp = cpp_total;
@@ -1322,9 +1338,14 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+    let (tile_max_w, tile_max_h) = if a810 {
+        (16384, 16384)
+    } else {
+        (ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
+    };
+    let max_w = (tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
         * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+    let max_h = (tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
         * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;

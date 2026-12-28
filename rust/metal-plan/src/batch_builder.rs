@@ -9666,6 +9666,10 @@ fn single_draw_load_store_prefers_sysmem(
     draw_count: u32,
     has_fb_fetch_barrier: bool,
 ) -> bool {
+    // The Adreno 810 emitter chooses from the draw count and the drawn area itself.
+    if chip_id == native_metal_schema::ADRENO810_CHIP_ID {
+        return false;
+    }
     use native_metal_schema::{attachment_flags, ImageLayout, PixelFormat, ADRENO750_CHIP_ID};
     if samples != 1 {
         return false;

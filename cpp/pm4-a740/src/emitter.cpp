@@ -99,6 +99,7 @@ bool pre_vsc_fb_guard_disabled() {
 }
 
 bool hw_vsc_disabled(uint32_t chip_id) {
+    if (NM_PM4_IS_GEN8) return true; // the A8XX visibility stream setup is not ported
     // Explicit override: NATIVE_METAL_DISABLE_HW_VSC=0 enables HW-VSC on any chip;
     // any other non-empty value disables it. Default: enabled on Adreno 750,
     // disabled on Adreno 740.
@@ -4175,6 +4176,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                         }
+#if NM_PM4_IS_GEN8
+                        // A810 without binning: tiles pay off when several layers are blended over each other. One
+                        // or two draws are as cheap in sysmem, and many draws would be replayed on every tile.
+                        if (facts.draws < (rp.colors[0].load_action == NM_LOAD_ACTION_LOAD ? 4u : 3u) || facts.draws > 48u || facts.fb_mask || facts.fb_barriers ||
+                            facts.indirect || raster_order_feedback || pass_has_uav_writes ||
+                            plan.total_tiles < 2u || plan.total_tiles > 64u) {
+                            if (!can_fallback_to_sysmem(rp)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                        }
+#endif
                         // Pre-VSC early SYSMEM short-circuit (BEFORE recording GMEM preamble/body
                         // scratch IBs or O(N^2) BO dedup): without HW VSC tile-visibility culling,
                         // keep 1-tile TILED/UBWC, tight-scissored, MSAA, memoryless/transient, and
@@ -4184,7 +4195,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         const bool a740_prefer_sysmem_1x =
                             (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
-                        if (!preferGmem1x &&
+                        if (!NM_PM4_IS_GEN8 && !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !raster_order_feedback &&
                             can_fallback_to_sysmem(rp)) {
@@ -6152,7 +6163,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                               (gmem_active_tiles > sGmemMaxTilesNoVsc) &&
                               (pass_draw_count >= 16u)));
                         const bool high_tile_pre_vsc_demote =
-                            base_high_tile_demote || a740_high_tile_color_demote || a740_linear_mrt_ls_demote;
+                            !NM_PM4_IS_GEN8 && (base_high_tile_demote || a740_high_tile_color_demote || a740_linear_mrt_ls_demote);
                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
                                           !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
                                           !fb_fetch_gmem_unsupported;

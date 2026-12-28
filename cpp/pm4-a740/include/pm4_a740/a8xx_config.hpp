@@ -66,6 +66,37 @@ inline SysmemCacheLayout a810_sysmem_layout() {
     return l;
 }
 
+// GMEM-mode carve-up (fd6_calc_gmem_cache_offsets, a8xx_gen1 + a8xx_vpc_cache_sm, one CCU): the VPC buffers and an
+// EIGHTH colour CCU at the top; tiles use everything below the colour CCU. The depth CCU is only written by custom
+// resolves, which this port does not do, so it may overlap the tiles (tu_pass.cc:890-896).
+inline SysmemCacheLayout a810_gmem_layout() {
+    SysmemCacheLayout l{};
+    l.vpc_bv_pos_size = 20u * 1024u;
+    l.vpc_attr_size = 16u * 1024u;
+    l.vpc_pos_size = 12u * 1024u;
+    l.color_fraction = kCcuEighth;
+    l.depth_fraction = kCcuFull;
+    uint32_t off = kA810GmemBytes;
+    l.vpc_bv_pos_offset = off -= l.vpc_bv_pos_size;
+    l.vpc_attr_offset = off -= l.vpc_attr_size;
+    l.vpc_pos_offset = off -= l.vpc_pos_size;
+    l.color_ccu_offset = off -= 16u * 1024u;
+    l.depth_ccu_offset = off - 256u * 1024u;
+    return l;
+}
+
+inline constexpr uint32_t kA810GmemUsableBytes = kA810GmemBytes - (20u + 16u + 12u + 16u) * 1024u; // 0x80000
+inline constexpr uint32_t kA810TileAlignW = 32u, kA810TileAlignH = 16u, kA810TileMax = 16384u;
+
+// Tiled rendering is opt-in (boot argument nm-gmem=1) until it has been proven on the phone.
+inline bool a810_gmem_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_A810_GMEM");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // Mesa a8xx_base_raw_magic_regs, minus TPL1_PS_ROTATION_CNTL which
 // tu6_init_static_regs rewrites to 0 straight after.
 struct RawReg {
@@ -116,5 +147,18 @@ inline struct fd_reg_pair sysmem_ccu_cache_cntl() {
     );
 #endif
 }
+
+#if NM_PM4_IS_GEN8
+inline struct fd_reg_pair gmem_ccu_cache_cntl() {
+    const a8xx::SysmemCacheLayout l = a8xx::a810_gmem_layout();
+    return RB_CCU_CACHE_CNTL(
+        NM_PM4_CHIP,
+        .depth_cache_size = static_cast<enum a6xx_ccu_cache_size>(l.depth_fraction),
+        .depth_offset = l.depth_ccu_offset,
+        .color_cache_size = static_cast<enum a6xx_ccu_cache_size>(l.color_fraction),
+        .color_offset = l.color_ccu_offset,
+    );
+}
+#endif
 
 } // namespace nm::pm4

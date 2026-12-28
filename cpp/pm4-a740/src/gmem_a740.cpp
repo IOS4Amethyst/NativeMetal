@@ -1385,11 +1385,14 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     }
     std::memset(out_plan, 0, sizeof(*out_plan));
 #if NM_PM4_IS_GEN8
-    // The A810 port renders in sysmem only for now: GMEM binning on Gen8 needs the new
-    // bin/VSC/resolve registers (TPL1_BIN_SIZE, RB_*_GMEM_DIMENSION, BV pos buffers, ...)
-    // that are not ported yet. Callers fall back to sysmem where the pass allows it.
-    (void)chip_id;
-    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    // Tiled drawing on the A810 is opt-in and covers one single-sampled colour target without depth, stored with the
+    // fast resolve. There is no visibility binning yet: every tile replays every draw. Callers fall back to sysmem.
+    if (!nm::pm4::a8xx::a810_gmem_enabled() || rp->color_count != 1u || rp->has_depth_stencil != 0u ||
+        sep_stencil != nullptr || resolve_mask != 0u || rp->reserved > 1u ||
+        (rp->sample_count ? rp->sample_count : 1u) != 1u ||
+        color_store_uses_cp_blit(rp->colors[0], 1u, rp->render_width, rp->render_height)) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
 #endif
 
     if (rp->color_count > 8u) {
@@ -1533,16 +1536,26 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM layout math:
     // tile_align_w = 96 (192 if 1bpp), tile_align_h = 32, gmem_align = 8 * 96 * 32 = 24576 B (0x6000).
+    // (A810: 32x16, freedreno_devices.py, 0x80000 usable.)
+#if NM_PM4_IS_GEN8
+    (void)chip_id;
+    uint32_t tile_align_w = nm::pm4::a8xx::kA810TileAlignW;
+    const uint32_t tile_align_h = nm::pm4::a8xx::kA810TileAlignH;
+    const uint32_t tile_max_w = nm::pm4::a8xx::kA810TileMax, tile_max_h = nm::pm4::a8xx::kA810TileMax;
+    const uint32_t usable_gmem_bytes = nm::pm4::a8xx::kA810GmemUsableBytes;
+#else
     uint32_t tile_align_w = NM_A740_TILE_ALIGN_W;
+    const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+    const uint32_t tile_max_w = NM_A740_TILE_MAX_W, tile_max_h = NM_A740_TILE_MAX_H;
+    const uint32_t usable_gmem_bytes =
+        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+#endif
     uint32_t block_align_shift = 3u;
     if (min_cpp == 1u && (tile_align_w % 64u) != 0u) {
         tile_align_w *= 2u;
         block_align_shift -= 1u;
     }
-    const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
-    const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1580,10 +1593,10 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
     const uint32_t max_w =
-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        (std::min(tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;
     const uint32_t max_h =
-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        (std::min(tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
         tile_align_h;
 
     static const bool sLinearWideTiles = []() {
@@ -1706,6 +1719,22 @@ uint32_t pack_rgb9e5(float r, float g, float b) {
     return (exp_shared << 27u) | (mantissa(bc) << 18u) | (mantissa(gc) << 9u) | mantissa(rc);
 }
 
+#if NM_PM4_IS_GEN8
+// tu6_emit_bin_size<A8XX>: per-block copies of the bin size and the GMEM size of every target (0x0 = sysmem).
+static NmEmitStatus emit_a8xx_bin_size(IbWriter &writer, uint32_t w, uint32_t h) {
+    std::pair<uint32_t, uint32_t> regs[13];
+    size_t n = 0;
+    auto add = [&](const struct fd_reg_pair &r) { regs[n++] = {r.reg, static_cast<uint32_t>(r.value)}; };
+    add(TPL1_BIN_SIZE(NM_PM4_CHIP, .binw = w, .binh = h));
+    add(TPL1_A2D_BIN_SIZE(NM_PM4_CHIP, .binw = w, .binh = h));
+    add(SP_BIN_SIZE(NM_PM4_CHIP, .binw = w, .binh = h));
+    for (uint32_t i = 0; i < 8u; ++i) add(RB_MRT_GMEM_DIMENSION_REG(NM_PM4_CHIP, i, .width = w, .height = h));
+    add(RB_DEPTH_GMEM_DIMENSION(NM_PM4_CHIP, .width = w, .height = h));
+    add(RB_STENCIL_GMEM_DIMENSION(NM_PM4_CHIP, .width = w, .height = h));
+    return writer.emit_context_reg_bunch(regs, n);
+}
+#endif
+
 NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmRenderPassBeginPayload &rp,
                                      const NmA740GmemTilePlan &plan,
@@ -1759,6 +1788,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             writer.mark_ccu_cntl_emitted();
         }
 
+#if NM_PM4_IS_GEN8
+        const auto ccu_cache = gmem_ccu_cache_cntl();
+#else
         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits RB_CCU_CACHE_CNTL on BR only.
         const uint32_t gmem_ccu_offset =
@@ -1772,6 +1804,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
             .color_offset = gmem_ccu_offset & 0x1FFFFFu,
         );
+#endif
         st = writer.emit_reg32(ccu_cache);
         if (st != NM_EMIT_OK) return st;
     }
@@ -2716,6 +2749,10 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl);
     if (st != NM_EMIT_OK) return st;
+#if NM_PM4_IS_GEN8
+    st = emit_a8xx_bin_size(writer, plan.bin_w, plan.bin_h);
+    if (st != NM_EMIT_OK) return st;
+#endif
     st = writer.emit_reg32(res_cntl3);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(vfd_mode);
@@ -3671,6 +3708,10 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(rb_cntl_sys);
     if (st != NM_EMIT_OK) return st;
+#if NM_PM4_IS_GEN8
+    st = emit_a8xx_bin_size(writer, 0u, 0u);
+    if (st != NM_EMIT_OK) return st;
+#endif
     st = writer.emit_reg32(res_cntl3_sys);
     if (st != NM_EMIT_OK) return st;
 

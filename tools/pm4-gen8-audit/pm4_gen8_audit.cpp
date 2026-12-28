@@ -5,7 +5,7 @@
 // builders hit `assert(!"invalid variant")` and return register 0 in that case,
 // so this links with -Wl,--wrap=__assert_fail and records each failure.
 //
-// usage: pm4_gen8_audit [--chip 0x44010000] [--rd-dir DIR] [--words-dir DIR] batch.bin...
+// usage: pm4_gen8_audit [--chip 0x44010000] [--rd-dir DIR] [--words-dir DIR] [--gmem-ib2] batch.bin...
 
 #include <cstdio>
 #include <cstdlib>
@@ -44,10 +44,12 @@ int main(int argc, char **argv) {
     const char *rd_dir = nullptr;
     const char *words_dir = nullptr;
     std::vector<const char *> files;
+    bool gmem_ib2 = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--chip") && i + 1 < argc) chip = (uint32_t)std::strtoul(argv[++i], nullptr, 0);
         else if (!std::strcmp(argv[i], "--rd-dir") && i + 1 < argc) rd_dir = argv[++i];
         else if (!std::strcmp(argv[i], "--words-dir") && i + 1 < argc) words_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--gmem-ib2")) gmem_ib2 = true; // the driver's IB size and tile bodies in IB2
         else files.push_back(argv[i]);
     }
     if (nm_pm4_select_chip(chip) != 0) {
@@ -61,7 +63,8 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         NmPm4SegmentedResult res{};
         NmPm4EmitConfig cfg{};
-        cfg.max_dwords_per_ib = 4096;
+        cfg.max_dwords_per_ib = gmem_ib2 ? 65536 : 4096;
+        if (gmem_ib2) cfg.flags |= NM_PM4_EMIT_FLAG_GMEM_IB2;
         cfg.max_bo_refs_per_ib = 256;
         cfg.max_relocs_per_ib = 1024;
         cfg.max_segments = 128;
