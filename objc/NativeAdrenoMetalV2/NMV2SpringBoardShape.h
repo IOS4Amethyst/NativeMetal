@@ -201,13 +201,23 @@ static void collectCurtains(void) {    // main queue
     gCurtainLineReady.store(true, std::memory_order_release);
 }
 
-// kaud90 photo: while an app records, a stock-size black pill (about 94 x 36 pt at y 13) with the orange dot shows below the hole although
-// the views above are all on it. This line names what is there: every visible layer in any window that is 70..150 pt wide, 28..48 pt high
-// and whose top is 8..30 pt down (the pinned ones are at 4), by its class (its view's when it has one) without "SBSystemAperture", e.g.
-// "SBP 7 _GainMapView156,13,94,36". kaud92 said 0 throughout while a 126 pt island was up: one budget for all windows, probably used up before the
-// island's, so each window has its own now.
-static char gPillLine[64];
-static std::atomic<bool> gPillLineReady{false};
+// kaud90 photo: while an app records, a black bar of the D94 island's size and place (about 125 x 37 pt at y 14) with the orange dot shows
+// below the hole. kaud95: both curtains were on the hole and it was still there. These lines name what is on screen there, by the size on
+// screen (a layer may be scaled): "SBP" for anything 60..170 x 20..60 pt whose top is 2..30 pt down near the middle, "SBO" for anything
+// 3..12 pt big there (the dot), each with its class, its superlayer's class and its rectangle. "SBQ w<windows> l<layers> c<1: a limit was
+// reached> p<bars> o<dots>" says how much was looked at, so that nothing found means something.
+constexpr unsigned kFoundLines = 7;    // the count, four bars, two dots
+static char gFound[kFoundLines][64];
+static std::atomic<unsigned> gFoundUsed{0};
+
+static const char *shortName(id layer) {
+    if (!layer) return "-";
+    id owner = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("delegate"));
+    const char *name = object_getClassName(owner ? owner : layer);
+    for (const char *prefix : {"SBSystemAperture", "SBRecordingIndicator"})
+        if (const char *cut = strstr(name, prefix)) return cut + strlen(prefix);
+    return name;
+}
 
 static void collectPills(void) {    // main queue
     Class windowClass = objc_getClass("UIWindow");
@@ -219,41 +229,47 @@ static void collectPills(void) {    // main queue
     using FloatFn = float (*)(id, SEL);
     NSArray *windows = ((NSArray * (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(
         windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO);
-    char names[64] = "", last[64] = "";
-    size_t used = 0;
-    unsigned found = 0, total = 0;
+    unsigned bars = 0, dots = 0, total = 0, count = 0, line = 1;
+    bool limit = false;
     id stack[128];
     for (id window in windows) {
+        ++count;
         unsigned depth = 0, seen = 0;
         stack[depth++] = ((IdFn)objc_msgSend)(window, sel_registerName("layer"));
-        while (depth && seen < 2500 && total < 15000) {
+        while (depth) {
+            if (seen >= 2500 || total >= 15000) {limit = true; break;}
             id layer = stack[--depth];
             ++seen;
             ++total;
             if (((BoolFn)objc_msgSend)(layer, sel_registerName("isHidden")) || ((FloatFn)objc_msgSend)(layer, sel_registerName("opacity")) <= 0.01f) continue;
             const CGRect b = ((RectFn)objc_msgSend)(layer, sel_registerName("bounds"));
-            if (b.size.width >= 70 && b.size.width <= 150 && b.size.height >= 28 && b.size.height <= 48) {
+            if (b.size.width >= 1 && b.size.width <= 600 && b.size.height >= 1 && b.size.height <= 200) {
                 const CGRect r = ((ConvFn)objc_msgSend)(layer, sel_registerName("convertRect:toLayer:"), b, nil);
-                id owner = ((IdFn)objc_msgSend)(layer, sel_registerName("delegate"));
-                const char *name = object_getClassName(owner ? owner : layer);
-                if (const char *cut = strstr(name, "SBSystemAperture")) name = cut + strlen("SBSystemAperture");
-                if (r.origin.y >= 8 && r.origin.y < 30) {
+                const double w = r.size.width, h = r.size.height, middle = r.origin.x + w / 2;
+                const bool near = middle >= 150 && middle <= 260;
+                const bool bar = near && w >= 60 && w <= 170 && h >= 20 && h <= 60 && r.origin.y >= 2 && r.origin.y < 30;
+                const bool dot = near && w >= 3 && w <= 12 && h >= 3 && h <= 12 && r.origin.y >= 5 && r.origin.y < 50;
+                if (bar || dot) {
                     char one[64];
-                    snprintf(one, sizeof one, " %.24s%d,%d,%d,%d", name, (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height);
-                    ++found;
-                    if (strcmp(one, last)) {
-                        const int n = snprintf(names + used, sizeof names - used, "%s", one);
-                        used = n < 0 || used + (size_t)n >= sizeof names ? sizeof names - 1 : used + (size_t)n;
-                        snprintf(last, sizeof last, "%s", one);
-                    }
+                    snprintf(one, sizeof one, "%s %.20s<%.14s %d,%d,%d,%d", bar ? "SBP" : "SBO", shortName(layer),
+                             shortName(((IdFn)objc_msgSend)(layer, sel_registerName("superlayer"))), (int)r.origin.x, (int)r.origin.y, (int)w, (int)h);
+                    unsigned &n = bar ? bars : dots;
+                    bool known = false;
+                    for (unsigned i = 1; i < line; ++i) known = known || !strcmp(gFound[i], one);
+                    if (!known && n < (bar ? 4u : 2u) && line < kFoundLines) snprintf(gFound[line++], sizeof gFound[0], "%s", one);
+                    if (!known) ++n;
                 }
             }
             NSArray *subs = (NSArray *)((IdFn)objc_msgSend)(layer, sel_registerName("sublayers"));
-            for (NSUInteger i = [subs count]; i > 0 && depth < 128; --i) stack[depth++] = [subs objectAtIndex:i - 1];
+            const NSUInteger children = subs ? [subs count] : 0;
+            for (NSUInteger i = children; i > 0; --i) {
+                if (depth >= 128) {limit = true; break;}
+                stack[depth++] = [subs objectAtIndex:i - 1];
+            }
         }
     }
-    snprintf(gPillLine, sizeof gPillLine, "SBP %u%s", found, names);
-    gPillLineReady.store(true, std::memory_order_release);
+    snprintf(gFound[0], sizeof gFound[0], "SBQ w%u l%u c%d p%u o%u", count, total, limit ? 1 : 0, bars, dots);
+    gFoundUsed.store(line, std::memory_order_release);
 }
 
 static void report(void) {
@@ -288,42 +304,37 @@ static void sendLine(const char *line) {
     for (const char *p = line; *p; ++p) send(0x7000u | (uint8_t)*p);
 }
 
-// The counters at 20 s, then every 10 s the pills (collectPills) and, in turn, the on-screen views or the counters, for the whole session (the lock screen and
-// apps both matter; the log samples the row periodically). Collecting is a short walk on the main queue; sending stays off it.
+// Rounds for the whole session, the first at 20 s: the counters, the views, the curtains and what is on screen around the hole, taken
+// together, then sent one line every 2.5 s, because the log keeps one line per process and samples it every 2 s. Collecting is a short
+// walk on the main queue; sending stays off it.
 static void pinAllCurtains(void);
+static void reportRound(void);
 
-static void reportTick(unsigned tick) {
-    if (tick & 1) {     // every second line, so a recording of 20 s has one
-        dispatch_async(dispatch_get_main_queue(), ^{
-            collectPills();
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                if (gPillLineReady.load(std::memory_order_acquire)) sendLine(gPillLine);
-            });
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                       ^{reportTick(tick + 1);});
-        return;
-    }
-    tick /= 2;
-    if (tick % 3) {
-        const bool curtains = tick % 3 == 2;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            collectViews();
-            collectCurtains();
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                if (gViewLineReady.load(std::memory_order_acquire)) sendLine(curtains && gCurtainLineReady.load(std::memory_order_acquire) ? gCurtainLine : gViewLine);
-            });
-        });
-    } else {
-        report();
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                   ^{reportTick(tick * 2 + 1);});
+static void reportLine(unsigned index) {    // utility queue
+    const unsigned found = gFoundUsed.load(std::memory_order_acquire);
+    if (index == 0) report();
+    else if (index == 1 && gViewLineReady.load(std::memory_order_acquire)) sendLine(gViewLine);
+    else if (index == 2 && gCurtainLineReady.load(std::memory_order_acquire)) sendLine(gCurtainLine);
+    else if (index >= 3 && index - 3 < found) sendLine(gFound[index - 3]);
+    const bool last = index >= 2 && index - 2 >= found;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC / 2), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (last) reportRound();
+        else reportLine(index + 1);
+    });
+}
+
+static void reportRound(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        collectViews();
+        collectCurtains();
+        collectPills();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{reportLine(0);});
+    });
 }
 
 static void reportLater(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
-                   ^{reportTick(0);});
+                   ^{reportRound();});
 }
 
 static void pinAgain(void) {
@@ -395,6 +406,12 @@ static NMV2Insets islandInsets(id self, SEL cmd) {
     NMV2Insets insets = gInsetsOriginal ? ((NMV2Insets (*)(id, SEL))gInsetsOriginal)(self, cmd) : NMV2Insets{};
     insets.top = kIslandTopPx / kScale;
     return insets;
+}
+
+// The orange or green dot is centred on this rectangle: on the D94 between the two sensors inside its island (36 pt from the island's left
+// edge, 9 pt wide, at the stock height). The hole has no such gap, so it goes right beside the island circle, level with it.
+static CGRect besideIsland(id, SEL) {
+    return CGRectMake((kPanelWidthPx + kIslandPx) / 2.0 / kScale + 4.0, kIslandTopPx / kScale, 9.0, kIslandPx / kScale);
 }
 
 static bool wanted(void) {
@@ -522,6 +539,10 @@ static void installHooks(void) {
         if (Method m = class_getInstanceMethod(metrics, sel_registerName("minimumScreenEdgeInsets"))) {
             gInsetsOriginal = method_setImplementation(m, (IMP)islandInsets);
             bits |= 8;
+        }
+        if (Method m = class_getInstanceMethod(metrics, sel_registerName("interSensorRegionInWindowSpace"))) {
+            method_setImplementation(m, (IMP)besideIsland);
+            bits |= 128;
         }
     }
     if (Class controller = objc_getClass("SBSystemApertureViewController")) {
