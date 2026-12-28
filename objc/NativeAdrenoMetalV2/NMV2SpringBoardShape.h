@@ -211,6 +211,7 @@ constexpr unsigned kFoundLines = 7;    // the count, four bars, two dots
 static char gFound[kFoundLines][64];
 static std::atomic<unsigned> gFoundUsed{0};
 static std::atomic<unsigned> gDotsSeen{0};    // main queue writes
+static id gStockBar = nil;    // main queue: the outermost layer with about the D94 island's rectangle in the last search
 
 static const char *shortName(id layer) {
     if (!layer) return "-";
@@ -233,6 +234,7 @@ static void collectPills(void) {    // main queue
         windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO);
     unsigned bars = 0, dots = 0, total = 0, count = 0, line = 1;
     bool limit = false;
+    gStockBar = nil;
     id stack[128];
     for (id window in windows) {
         ++count;
@@ -251,6 +253,9 @@ static void collectPills(void) {    // main queue
                 const bool near = middle >= 150 && middle <= 260;
                 const bool bar = near && w >= 60 && w <= 170 && h >= 20 && h <= 60 && r.origin.y >= 2 && r.origin.y < 30;
                 const bool dot = near && w >= 3 && w <= 12 && h >= 3 && h <= 12 && r.origin.y >= 5 && r.origin.y < 50;
+                // The photo: about 125 x 33..37 pt, centred, its top 11..14 pt down.
+                if (!gStockBar && bar && w >= 112 && w <= 138 && h >= 28 && h <= 44 && r.origin.y >= 7 && r.origin.y <= 20 && middle >= 197 && middle <= 210)
+                    gStockBar = layer;
                 if (bar || dot) {
                     char one[64];
                     snprintf(one, sizeof one, "%s %.20s<%.14s %d,%d,%d,%d", bar ? "SBP" : "SBO", shortName(layer),
@@ -474,31 +479,10 @@ static void pinCurtainsSoon(void) {
     });
 }
 
-// Test images only (file island-steps beside the driver's binary): which of SpringBoard's own pieces is the black bar? From when a
-// recording's dot shows (more than the one dot view that is always there), each candidate is hidden for 6 s and shown again for 4 s, so the
-// person sees at which step the bar goes. The log gets "SBT <step> on <1: it was there>". A bar that stays through all of them is not
-// SpringBoard's. Runs again for the next recording.
-constexpr unsigned kSteps = 7;
-static id field(id object, const char *name) {
-    Ivar v = object ? class_getInstanceVariable(object_getClass(object), name) : nullptr;
-    return v ? object_getIvar(object, v) : nil;
-}
-static id candidate(unsigned step, unsigned part) {    // main queue
-    id controller = (__bridge id)gController.load(std::memory_order_relaxed);
-    id host = field(controller, "_curtainViewHoster");
-    const Class hostClass = objc_getClass("SBSystemApertureCurtainViewController");
-    if (host && object_getClass(host) != hostClass) host = nil;    // its fields are read by name
-    switch (step) {
-    case 1: return part ? nil : field(host, "_systemApertureViewControllerPortalView");
-    case 2: return part ? nil : controllerCurtain(1);
-    case 3: return part ? nil : controllerCurtain(0);
-    case 4: return field(host, part ? "_highLevelSubBackgroundParent" : "_highLevelBackgroundParent");
-    case 5: return field(controller, part ? "_containerSubBackgroundParent" : "_containerBackgroundParent");
-    case 6: return part ? nil : field(controller, "_containerParent");
-    case 7: return part || !host ? nil : ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(host, sel_registerName("view")), sel_registerName("window"));
-    default: return nil;
-    }
-}
+// Test images only (file island-steps beside the driver's binary): where does the black bar come from? kaud97 hid the island, both curtains
+// and the curtain window one by one and the bar stayed, so it is not one of SpringBoard's own pieces. SpringBoard's windows also host every
+// other process's scenes: from when a recording's dot shows, each visible window is hidden for 3 s and shown for 2 s, so the person sees at
+// which one the bar goes. The log gets "SBW <number>/<of> <window class>.<its scene's class>". Runs again for the next recording.
 static void setLayerHidden(id view, BOOL hidden) {
     id layer = view ? ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer")) : nil;
     if (layer) ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setHidden:"), hidden);
@@ -508,25 +492,29 @@ static bool layerHidden(id view) {
     return layer && ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isHidden"));
 }
 static void waitForRecording(void);
-static void runStep(unsigned step) {    // main queue
-    if (step > kSteps) {
+static NSArray *gStepWindows = nil;    // main queue
+static void runStep(unsigned step) {    // main queue; from 0
+    if (step == 0)
+        gStepWindows = ((NSArray * (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(
+            objc_getClass("UIWindow"), sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, YES);
+    const unsigned count = (unsigned)[gStepWindows count];
+    if (step >= count) {
+        gStepWindows = nil;
         gStepping.store(false);
         waitForRecording();
         return;
     }
-    id first = candidate(step, 0), second = candidate(step, 1);
-    if (first && layerHidden(first)) first = nil;    // iOS hides it already: leave that alone
-    if (second && layerHidden(second)) second = nil;
-    setLayerHidden(first, YES);
-    setLayerHidden(second, YES);
+    id window = [gStepWindows objectAtIndex:step];
+    if (layerHidden(window)) {runStep(step + 1); return;}
+    setLayerHidden(window, YES);
+    id scene = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("windowScene"));
     char line[64];
-    snprintf(line, sizeof line, "SBT %u on %d%d", step, first ? 1 : 0, second ? 1 : 0);
+    snprintf(line, sizeof line, "SBW %u/%u %.30s.%.16s", step, count, object_getClassName(window), scene ? object_getClassName(scene) : "-");
     NSString *text = [NSString stringWithUTF8String:line];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{sendLine([text UTF8String]);});
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        setLayerHidden(first, NO);
-        setLayerHidden(second, NO);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(step + 1);});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        setLayerHidden(window, NO);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(step + 1);});
     });
 }
 static void waitForRecording(void) {
@@ -538,7 +526,7 @@ static void waitForRecording(void) {
         if (!recording || !ended) {waitForRecording(); return;}
         ended = false;
         gStepping.store(true);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(1);});
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(0);});
     });
 }
 static bool stepsWanted(void) {
@@ -550,6 +538,29 @@ static bool stepsWanted(void) {
     if (!slash || (size_t)(slash - path) + sizeof "/island-steps" > sizeof path) return false;
     strcpy(slash, "/island-steps");
     return access(path, R_OK) == 0;
+}
+
+// Test images only, in every other UIKit process that loads the driver: every 2 s look for a layer with the D94 island's rectangle and hide
+// it; the process's row in the log then names it. Voice Memos also reports when there is none.
+static void searchApp(unsigned round) {    // main queue
+    static char hidden[64] = "";    // stays the process's row once something was hidden
+    collectPills();
+    if (gStockBar) {
+        const CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(gStockBar, sel_registerName("bounds"));
+        const CGRect r = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(gStockBar, sel_registerName("convertRect:toLayer:"), b, nil);
+        snprintf(hidden, sizeof hidden, "SBH %.20s<%.14s %d,%d,%d,%d", shortName(gStockBar),
+                 shortName(((id (*)(id, SEL))objc_msgSend)(gStockBar, sel_registerName("superlayer"))), (int)r.origin.x, (int)r.origin.y,
+                 (int)r.size.width, (int)r.size.height);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(gStockBar, sel_registerName("setHidden:"), YES);
+    }
+    const char *prog = getprogname();
+    const bool memos = prog && !strcmp(prog, "VoiceMemos");
+    if (gStockBar || (round % 5 == 0 && (hidden[0] || memos))) {
+        const unsigned found = gFoundUsed.load(std::memory_order_acquire);
+        NSString *text = [NSString stringWithUTF8String:hidden[0] ? hidden : gFound[(round / 5) % (found ? found : 1)]];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{sendLine([text UTF8String]);});
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{searchApp(round + 1);});
 }
 
 // Main queue: every curtain in every window (internal ones too) is pinned; the walk is bounded, per window.
@@ -694,16 +705,21 @@ __attribute__((constructor)) static void installAtLoad(void) {
         // Not only from deviceCreated: kaud51-53 showed the stock curtain next to the hooked island, and no driver row from
         // SpringBoard. The curtain gets its frame before this bundle loads, so without these walks it stays at the D94 place.
         if (gInstalled.load(std::memory_order_acquire)) startPinning();
+    } else if (wanted() && stepsWanted()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{searchApp(0);});
     }
 }
 
 // The device's creation: the accelerator connection exists, so SpringBoard can report.
 static void deviceCreated(mach_port_t service) {
     const char *prog = getprogname();
-    if (!prog || strcmp(prog, "SpringBoard")) return;
+    mach_port_t expected = MACH_PORT_NULL;
+    if (!prog || strcmp(prog, "SpringBoard")) {
+        if (service != MACH_PORT_NULL) (void)gService.compare_exchange_strong(expected, service);    // searchApp
+        return;
+    }
     installHooks();
     startPinning();
-    mach_port_t expected = MACH_PORT_NULL;
     if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) {
         reportLater();
         if (stepsWanted())
