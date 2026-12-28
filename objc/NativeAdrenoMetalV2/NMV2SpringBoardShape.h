@@ -30,7 +30,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 @protocol NMV2RectShape
 - (instancetype)initWithRect:(CGRect)rect;
@@ -210,8 +209,6 @@ static void collectCurtains(void) {    // main queue
 constexpr unsigned kFoundLines = 12;    // the count, four bars, two dots, five layers of the above-blanking window
 static char gFound[kFoundLines][64];
 static std::atomic<unsigned> gFoundUsed{0};
-static std::atomic<unsigned> gDotsSeen{0};    // main queue writes
-static id gStockBar = nil;    // main queue: the outermost layer with about the D94 island's rectangle in the last search
 
 static const char *shortName(id layer) {
     if (!layer) return "-";
@@ -234,7 +231,6 @@ static void collectPills(void) {    // main queue
         windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO);
     unsigned bars = 0, dots = 0, total = 0, count = 0, line = 1;
     bool limit = false;
-    gStockBar = nil;
     id stack[128];
     for (id window in windows) {
         ++count;
@@ -253,9 +249,6 @@ static void collectPills(void) {    // main queue
                 const bool near = middle >= 150 && middle <= 260;
                 const bool bar = near && w >= 60 && w <= 170 && h >= 20 && h <= 60 && r.origin.y >= 2 && r.origin.y < 30;
                 const bool dot = near && w >= 3 && w <= 12 && h >= 3 && h <= 12 && r.origin.y >= 5 && r.origin.y < 50;
-                // The photo: about 125 x 33..37 pt, centred, its top 11..14 pt down.
-                if (!gStockBar && bar && w >= 112 && w <= 138 && h >= 28 && h <= 44 && r.origin.y >= 7 && r.origin.y <= 20 && middle >= 197 && middle <= 210)
-                    gStockBar = layer;
                 if (bar || dot) {
                     char one[64];
                     snprintf(one, sizeof one, "%s %.20s<%.14s %d,%d,%d,%d", bar ? "SBP" : "SBO", shortName(layer),
@@ -294,7 +287,6 @@ static void collectPills(void) {    // main queue
         }
     snprintf(gFound[0], sizeof gFound[0], "SBQ w%u l%u c%d p%u o%u", count, total, limit ? 1 : 0, bars, dots);
     gFoundUsed.store(line, std::memory_order_release);
-    gDotsSeen.store(dots, std::memory_order_release);
 }
 
 static void report(void) {
@@ -334,12 +326,10 @@ static void sendLine(const char *line) {
 // walk on the main queue; sending stays off it.
 static void pinAllCurtains(void);
 static void reportRound(void);
-static std::atomic<bool> gStepping{false};    // runStep
 
 static void reportLine(unsigned index) {    // utility queue
     const unsigned found = gFoundUsed.load(std::memory_order_acquire);
-    if (gStepping.load()) {}    // the row belongs to the steps (runStep)
-    else if (index == 0) report();
+    if (index == 0) report();
     else if (index == 1 && gViewLineReady.load(std::memory_order_acquire)) sendLine(gViewLine);
     else if (index == 2 && gCurtainLineReady.load(std::memory_order_acquire)) sendLine(gCurtainLine);
     else if (index >= 3 && index - 3 < found) sendLine(gFound[index - 3]);
@@ -455,8 +445,7 @@ static IMP gCurtainSetFrame = nullptr, gCurtainSetBounds = nullptr, gCurtainSetC
 // gpu36: "SBN _SBSystemApertureMagiciansCurtainView<UIView" with c0/0: the curtain got its stock frame before this bundle loaded
 // and no setter ran afterwards, so waiting for a setter is not enough. The target is the island circle in window (= screen) points,
 // which needs neither the controller nor a sensor-frame call; curtains are also found by walking every window and pinned directly.
-static void pinCurtain(id view) {
-    gCurtainCalls.fetch_add(1, std::memory_order_relaxed);
+static void pinTo(id view, CGRect island) {    // window points
     static thread_local bool busy = false;
     if (busy || !gCurtainSetFrame) return;
     using IdFn = id (*)(id, SEL);
@@ -464,8 +453,6 @@ static void pinCurtain(id view) {
     using ConvFn = CGRect (*)(id, SEL, CGRect, id);
     id parent = ((IdFn)objc_msgSend)(view, sel_registerName("superview"));
     if (!parent || !((IdFn)objc_msgSend)(view, sel_registerName("window"))) return;
-    const CGRect island = CGRectMake((kPanelWidthPx - kIslandPx) / 2.0 / kScale, kIslandTopPx / kScale, kIslandPx / kScale,
-                                     kIslandPx / kScale);
     const CGRect target = ((ConvFn)objc_msgSend)(parent, sel_registerName("convertRect:fromView:"), island, nil);
     const CGRect now = ((RectFn)objc_msgSend)(view, sel_registerName("frame"));
     auto near = [](double a, double b) {return a - b < 0.5 && b - a < 0.5;};
@@ -478,10 +465,23 @@ static void pinCurtain(id view) {
     gCurtainFixes.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Main queue: the controller's own two, whatever window they are in.
+static void pinCurtain(id view) {
+    gCurtainCalls.fetch_add(1, std::memory_order_relaxed);
+    pinTo(view, CGRectMake((kPanelWidthPx - kIslandPx) / 2.0 / kScale, kIslandTopPx / kScale, kIslandPx / kScale, kIslandPx / kScale));
+}
+
+// Main queue: the controller's own two, whatever window they are in, and the view the recording dot follows: a square of the dot's
+// rectangle (besideIsland). It was 13 pt too low (kaud96 to kaud99: 220,28,9,9), still at the D94's height.
 static void pinControllerCurtains(void) {
     for (unsigned i = 0; i < 2; ++i)
         if (id curtain = controllerCurtain(i)) pinCurtain(curtain);
+    id controller = (__bridge id)gController.load(std::memory_order_relaxed);
+    Class cls = objc_getClass("SBSystemApertureViewController");
+    Ivar anchor = controller && cls ? class_getInstanceVariable(cls, "_interSensorRegionMatchMovePositionSourceView") : nullptr;
+    if (id view = anchor ? object_getIvar(controller, anchor) : nil) {
+        const CGRect dot = besideIsland(nil, nullptr);
+        pinTo(view, CGRectMake(dot.origin.x, dot.origin.y + (dot.size.height - dot.size.width) / 2.0, dot.size.width, dot.size.width));
+    }
 }
 
 // After a layout asked for the sensor frame: once it is over, and again when a curtain that had no window yet has moved into one. One
@@ -494,90 +494,6 @@ static void pinCurtainsSoon(void) {
         waiting.store(false);
         pinControllerCurtains();
     });
-}
-
-// Test images only (file island-steps beside the driver's binary): where does the black bar come from? kaud97 hid the island, both curtains
-// and the curtain window one by one and the bar stayed, so it is not one of SpringBoard's own pieces. SpringBoard's windows also host every
-// other process's scenes: from when a recording's dot shows, each visible window is hidden for 3 s and shown for 2 s, so the person sees at
-// which one the bar goes. The log gets "SBW <number>/<of> <window class>.<its scene's class>". Runs again for the next recording.
-static void setLayerHidden(id view, BOOL hidden) {
-    id layer = view ? ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer")) : nil;
-    if (layer) ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setHidden:"), hidden);
-}
-static bool layerHidden(id view) {
-    id layer = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
-    return layer && ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isHidden"));
-}
-static void waitForRecording(void);
-static NSArray *gStepWindows = nil;    // main queue
-static void runStep(unsigned step) {    // main queue; from 0
-    if (step == 0)
-        gStepWindows = ((NSArray * (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(
-            objc_getClass("UIWindow"), sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, YES);
-    const unsigned count = (unsigned)[gStepWindows count];
-    if (step >= count) {
-        gStepWindows = nil;
-        gStepping.store(false);
-        waitForRecording();
-        return;
-    }
-    id window = [gStepWindows objectAtIndex:step];
-    if (layerHidden(window)) {runStep(step + 1); return;}
-    setLayerHidden(window, YES);
-    id scene = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("windowScene"));
-    char line[64];
-    snprintf(line, sizeof line, "SBW %u/%u %.30s.%.16s", step, count, object_getClassName(window), scene ? object_getClassName(scene) : "-");
-    NSString *text = [NSString stringWithUTF8String:line];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{sendLine([text UTF8String]);});
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        setLayerHidden(window, NO);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(step + 1);});
-    });
-}
-static void waitForRecording(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        static bool ended = true;
-        collectPills();
-        const bool recording = gDotsSeen.load(std::memory_order_acquire) > 1;
-        if (!recording) ended = true;
-        if (!recording || !ended) {waitForRecording(); return;}
-        ended = false;
-        gStepping.store(true);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{runStep(0);});
-    });
-}
-static bool stepsWanted(void) {
-    Dl_info info = {};
-    if (!dladdr((const void *)&gStepping, &info) || !info.dli_fname) return false;
-    char path[1024];
-    snprintf(path, sizeof path, "%s", info.dli_fname);
-    char *slash = strrchr(path, '/');
-    if (!slash || (size_t)(slash - path) + sizeof "/island-steps" > sizeof path) return false;
-    strcpy(slash, "/island-steps");
-    return access(path, R_OK) == 0;
-}
-
-// Test images only, in every other UIKit process that loads the driver: every 2 s look for a layer with the D94 island's rectangle and hide
-// it; the process's row in the log then names it. Voice Memos also reports when there is none.
-static void searchApp(unsigned round) {    // main queue
-    static char hidden[64] = "";    // stays the process's row once something was hidden
-    collectPills();
-    if (gStockBar) {
-        const CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(gStockBar, sel_registerName("bounds"));
-        const CGRect r = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(gStockBar, sel_registerName("convertRect:toLayer:"), b, nil);
-        snprintf(hidden, sizeof hidden, "SBH %.20s<%.14s %d,%d,%d,%d", shortName(gStockBar),
-                 shortName(((id (*)(id, SEL))objc_msgSend)(gStockBar, sel_registerName("superlayer"))), (int)r.origin.x, (int)r.origin.y,
-                 (int)r.size.width, (int)r.size.height);
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(gStockBar, sel_registerName("setHidden:"), YES);
-    }
-    const char *prog = getprogname();
-    const bool memos = prog && !strcmp(prog, "VoiceMemos");
-    if (gStockBar || (round % 5 == 0 && (hidden[0] || memos))) {
-        const unsigned found = gFoundUsed.load(std::memory_order_acquire);
-        NSString *text = [NSString stringWithUTF8String:hidden[0] ? hidden : gFound[(round / 5) % (found ? found : 1)]];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{sendLine([text UTF8String]);});
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{searchApp(round + 1);});
 }
 
 // Main queue: every curtain in every window (internal ones too) is pinned; the walk is bounded, per window.
@@ -745,26 +661,17 @@ __attribute__((constructor)) static void installAtLoad(void) {
         // Not only from deviceCreated: kaud51-53 showed the stock curtain next to the hooked island, and no driver row from
         // SpringBoard. The curtain gets its frame before this bundle loads, so without these walks it stays at the D94 place.
         if (gInstalled.load(std::memory_order_acquire)) startPinning();
-    } else if (wanted() && stepsWanted()) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{searchApp(0);});
     }
 }
 
 // The device's creation: the accelerator connection exists, so SpringBoard can report.
 static void deviceCreated(mach_port_t service) {
     const char *prog = getprogname();
-    mach_port_t expected = MACH_PORT_NULL;
-    if (!prog || strcmp(prog, "SpringBoard")) {
-        if (service != MACH_PORT_NULL) (void)gService.compare_exchange_strong(expected, service);    // searchApp
-        return;
-    }
+    if (!prog || strcmp(prog, "SpringBoard")) return;
     installHooks();
     startPinning();
-    if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) {
-        reportLater();
-        if (stepsWanted())
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{waitForRecording();});
-    }
+    mach_port_t expected = MACH_PORT_NULL;
+    if (service != MACH_PORT_NULL && gService.compare_exchange_strong(expected, service)) reportLater();
 }
 
 }  // namespace nm_v2_sbshape
