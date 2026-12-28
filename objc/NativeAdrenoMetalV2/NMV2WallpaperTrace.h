@@ -87,6 +87,11 @@ static void deviceCreated(void) {
         method_setImplementation(m, (IMP)setStyleAnimated);
     }
     nm_v2_kernel_note_refusal(gSetStyle && gSetStyleAnimated ? "bg watching" : "bg setter missing");
+    // Does RenderBox stay off the GPU here (keepRenderBoxOnCpu)? "queue made" from SpringBoard would be the other sign that it does not.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        Class rb = objc_getClass("RBDevice");
+        nm_v2_kernel_note_refusal(!rb ? "rb none" : ((BOOL (*)(id, SEL))objc_msgSend)((id)rb, sel_registerName("isSupported")) ? "rb gpu" : "rb cpu");
+    });
 }
 
 }  // namespace nm_v2_wallpaper

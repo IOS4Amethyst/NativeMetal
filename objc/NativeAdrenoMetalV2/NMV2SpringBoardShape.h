@@ -442,11 +442,29 @@ static void installCornerHooks(void) {
         gCornerIgnoringZoomOriginal = method_setImplementation(m, (IMP)cornerRadiusIgnoringZoom);
 }
 
+// The lock screen's glass clock is drawn by SwiftUI through RenderBox in SpringBoard. It was missing in every image in which SpringBoard had
+// the GPU (kaud17 to kaud34, kaud64) and there in those in which it had none (kaud50 to kaud63), where RenderBox draws with the CPU. What
+// goes wrong on the GPU is not known. RenderBox has a switch for this, RB_DISABLE_GPU, read once at its first use; when that was before
+// this bundle came, its two questions for a device are answered the same way. The rest of SpringBoard keeps the GPU.
+// NM_V2_SB_RB_GPU=1 leaves RenderBox alone.
+static id noRenderBoxDevice(id, SEL) {return nil;}
+static BOOL renderBoxUnsupported(id, SEL) {return NO;}
+static void keepRenderBoxOnCpu(void) {
+    const char *env = getenv("NM_V2_SB_RB_GPU");
+    if (env && env[0] == '1') return;
+    (void)setenv("RB_DISABLE_GPU", "1", 1);
+    Class device = objc_getClass("RBDevice");
+    if (!device) return;    // not loaded yet: it will read the switch
+    if (Method m = class_getClassMethod(device, sel_registerName("sharedDefaultDevice"))) method_setImplementation(m, (IMP)noRenderBoxDevice);
+    if (Method m = class_getClassMethod(device, sel_registerName("isSupported"))) method_setImplementation(m, (IMP)renderBoxUnsupported);
+}
+
 // Earliest point: the bundle's load.
 __attribute__((constructor)) static void installAtLoad(void) {
     installCornerHooks();
     const char *prog = getprogname();
     if (prog && !strcmp(prog, "SpringBoard")) {
+        keepRenderBoxOnCpu();
         installHooks();
         // Not only from deviceCreated: kaud51-53 showed the stock curtain next to the hooked island, and no driver row from
         // SpringBoard. The curtain gets its frame before this bundle loads, so without these walks it stays at the D94 place.
