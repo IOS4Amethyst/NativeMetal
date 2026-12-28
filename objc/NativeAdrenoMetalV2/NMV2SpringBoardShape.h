@@ -168,9 +168,44 @@ static void collectViews(void) {    // main queue
 
 static void sendLine(const char *line);
 
+// The controller's two curtains, by its own fields: viewWillLayoutSubviews gives both the sensor frame. The second one is in the curtain
+// scene's window, which the bounded walks may never reach.
+static id controllerCurtain(unsigned which) {
+    id controller = (__bridge id)gController.load(std::memory_order_relaxed);
+    Class cls = objc_getClass("SBSystemApertureViewController");
+    if (!controller || !cls) return nil;
+    Ivar field = class_getInstanceVariable(cls, which ? "_highLevelMagiciansCurtainView" : "_magiciansCurtainView");
+    return field ? object_getIvar(controller, field) : nil;
+}
+
+// "SBC a188,4,30,30w1h0 b156,13,94,36w1h0": both curtains in window points, whether each has a window and is hidden.
+static char gCurtainLine[64];
+static std::atomic<bool> gCurtainLineReady{false};
+static void collectCurtains(void) {    // main queue
+    using IdFn = id (*)(id, SEL);
+    using RectFn = CGRect (*)(id, SEL);
+    using ConvFn = CGRect (*)(id, SEL, CGRect, id);
+    using BoolFn = BOOL (*)(id, SEL);
+    char line[64];
+    int n = snprintf(line, sizeof line, "SBC");
+    for (unsigned i = 0; i < 2 && n > 0 && n < (int)sizeof line; ++i) {
+        id v = controllerCurtain(i);
+        if (!v) {n += snprintf(line + n, sizeof line - n, " %c-", (int)('a' + i)); continue;}
+        const CGRect b = ((RectFn)objc_msgSend)(v, sel_registerName("bounds"));
+        const CGRect f = ((ConvFn)objc_msgSend)(v, sel_registerName("convertRect:toView:"), b, nil);
+        n += snprintf(line + n, sizeof line - n, " %c%d,%d,%d,%dw%dh%d", (int)('a' + i), (int)f.origin.x, (int)f.origin.y, (int)f.size.width,
+                      (int)f.size.height, ((IdFn)objc_msgSend)(v, sel_registerName("window")) ? 1 : 0,
+                      ((BoolFn)objc_msgSend)(v, sel_registerName("isHidden")) ? 1 : 0);
+    }
+    snprintf(gCurtainLine, sizeof gCurtainLine, "%s", line);
+    gCurtainLineReady.store(true, std::memory_order_release);
+}
+
 // kaud90 photo: while an app records, a stock-size black pill (about 94 x 36 pt at y 13) with the orange dot shows below the hole although
 // the views above are all on it. This line names what is there: every visible layer in any window that is 70..150 pt wide, 28..48 pt high
-// and in the top 30 pt, by its class (its view's when it has one) without "SBSystemAperture", e.g. "SBP 7 _GainMapView156,13,94,36".
+// and whose top is 8..30 pt down (the pinned ones are at 4), by its class (its view's when it has one) without "SBSystemAperture", e.g.
+// "SBP 7 _GainMapView156,13,94,36". kaud92 said 0 throughout while a 126 pt island was up: one budget for all windows, probably used up before the
+// island's, so each window has its own now.
 static char gPillLine[64];
 static std::atomic<bool> gPillLineReady{false};
 
@@ -183,17 +218,18 @@ static void collectPills(void) {    // main queue
     using BoolFn = BOOL (*)(id, SEL);
     using FloatFn = float (*)(id, SEL);
     NSArray *windows = ((NSArray * (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(
-        windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, YES);
+        windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO);
     char names[64] = "", last[64] = "";
     size_t used = 0;
-    unsigned found = 0, seen = 0;
+    unsigned found = 0, total = 0;
     id stack[128];
     for (id window in windows) {
-        unsigned depth = 0;
+        unsigned depth = 0, seen = 0;
         stack[depth++] = ((IdFn)objc_msgSend)(window, sel_registerName("layer"));
-        while (depth && seen < 4000) {
+        while (depth && seen < 2500 && total < 15000) {
             id layer = stack[--depth];
             ++seen;
+            ++total;
             if (((BoolFn)objc_msgSend)(layer, sel_registerName("isHidden")) || ((FloatFn)objc_msgSend)(layer, sel_registerName("opacity")) <= 0.01f) continue;
             const CGRect b = ((RectFn)objc_msgSend)(layer, sel_registerName("bounds"));
             if (b.size.width >= 70 && b.size.width <= 150 && b.size.height >= 28 && b.size.height <= 48) {
@@ -201,7 +237,7 @@ static void collectPills(void) {    // main queue
                 id owner = ((IdFn)objc_msgSend)(layer, sel_registerName("delegate"));
                 const char *name = object_getClassName(owner ? owner : layer);
                 if (const char *cut = strstr(name, "SBSystemAperture")) name = cut + strlen("SBSystemAperture");
-                if (r.origin.y >= 0 && r.origin.y < 30) {
+                if (r.origin.y >= 8 && r.origin.y < 30) {
                     char one[64];
                     snprintf(one, sizeof one, " %.24s%d,%d,%d,%d", name, (int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height);
                     ++found;
@@ -270,11 +306,12 @@ static void reportTick(unsigned tick) {
     }
     tick /= 2;
     if (tick % 3) {
-        const bool names = tick % 3 == 2;
+        const bool curtains = tick % 3 == 2;
         dispatch_async(dispatch_get_main_queue(), ^{
             collectViews();
+            collectCurtains();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                if (gViewLineReady.load(std::memory_order_acquire)) sendLine(names && gNameLine[0] ? gNameLine : gViewLine);
+                if (gViewLineReady.load(std::memory_order_acquire)) sendLine(curtains && gCurtainLineReady.load(std::memory_order_acquire) ? gCurtainLine : gViewLine);
             });
         });
     } else {
@@ -321,6 +358,7 @@ static void rememberFrame(CGRect in, CGRect out) {
     gFrameLock.store(false, std::memory_order_release);
 }
 
+static void pinCurtainsSoon(void);
 static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
     gController.store((__bridge void *)self, std::memory_order_relaxed);
     const CGRect frame = gFrameOriginal ? ((CGRect (*)(id, SEL, CGRect))gFrameOriginal)(self, cmd, bounds) : CGRect{};
@@ -330,6 +368,7 @@ static CGRect sensorFrame(id self, SEL cmd, CGRect bounds) {
     gSensorY.store(frame.origin.y, std::memory_order_relaxed);
     gSensorW.store(frame.size.width, std::memory_order_relaxed);
     gSensorH.store(frame.size.height, std::memory_order_release);
+    pinCurtainsSoon();
     return frame;
 }
 
@@ -395,8 +434,27 @@ static void pinCurtain(id view) {
     gCurtainFixes.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Main queue: every curtain in every window (internal ones too) is pinned; the walk is bounded.
+// Main queue: the controller's own two, whatever window they are in.
+static void pinControllerCurtains(void) {
+    for (unsigned i = 0; i < 2; ++i)
+        if (id curtain = controllerCurtain(i)) pinCurtain(curtain);
+}
+
+// After a layout asked for the sensor frame: once it is over, and again when a curtain that had no window yet has moved into one. One
+// pair at a time.
+static void pinCurtainsSoon(void) {
+    static std::atomic<bool> waiting{false};
+    if (waiting.exchange(true)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{pinControllerCurtains();});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+        waiting.store(false);
+        pinControllerCurtains();
+    });
+}
+
+// Main queue: every curtain in every window (internal ones too) is pinned; the walk is bounded, per window.
 static void pinAllCurtains(void) {
+    pinControllerCurtains();
     Class windowClass = objc_getClass("UIWindow");
     Class curtainClass = objc_getClass("_SBSystemApertureMagiciansCurtainView");
     if (!windowClass || !curtainClass) return;
@@ -404,12 +462,11 @@ static void pinAllCurtains(void) {
     using IdFn = id (*)(id, SEL);
     id windows = ((AllFn)objc_msgSend)((id)windowClass, sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO);
     if (!windows) return;
-    unsigned seen = 0;
     for (id window in (NSArray *)windows) {
         id stack[128];
-        unsigned depth = 0;
+        unsigned depth = 0, seen = 0;
         stack[depth++] = window;
-        while (depth && seen < 6000) {
+        while (depth && seen < 3000) {
             id v = stack[--depth];
             ++seen;
             if (object_getClass(v) == curtainClass) {
