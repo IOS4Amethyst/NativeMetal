@@ -1545,10 +1545,10 @@ static void nm_v2_send_row(mach_port_t service, uint32_t row, const char *line, 
 #endif
 static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = false) {
 #if TARGET_OS_IPHONE
-    constexpr uint32_t kMostRows = 24u;
+    constexpr uint32_t kMostRows = 20u;
     const char *prog = getprogname();
     const bool springBoard = prog && !strcmp(prog, "SpringBoard");
-    // In a test image SpringBoard has rows 0..15, nm_v2_profile_row 16..23 and the others 24..47.
+    // In a test image SpringBoard has rows 0..15, nm_v2_profile_row 16..23 and 44..47 and the others 24..43.
     const uint32_t kMaxPerProcess = !nm_v2_trace_steps() ? 6u : springBoard ? 16u : kMostRows;
     static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
     static uint32_t sSeen[kMostRows];
@@ -1586,12 +1586,13 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
 // rows are used again and again; the boot log keeps every change.
 extern "C" void nm_v2_profile_row(uint32_t index, const char *text) {
     const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
-    if (service == MACH_PORT_NULL || !text || index >= 4u) return;
+    if (service == MACH_PORT_NULL || !text || index >= 8u) return;
     const char *prog = getprogname();
     const bool compositor = prog && !strcmp(prog, "backboardd");
+    if (index >= 4u && !compositor) return;
     char line[96];
     snprintf(line, sizeof(line), "%s%u %s", compositor ? "gpu-bb" : "gpu-web", index, text);
-    nm_v2_send_row(service, (compositor ? 20u : 16u) + index, line, false);
+    nm_v2_send_row(service, (index >= 4u ? 40u : compositor ? 20u : 16u) + index, line, false);
 }
 #endif
 

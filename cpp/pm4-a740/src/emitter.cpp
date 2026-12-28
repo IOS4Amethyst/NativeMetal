@@ -236,6 +236,8 @@ struct PassProfileState {
     uint32_t batch_end_slot = UINT32_MAX;
     uint32_t cur_barriers = 0u;
     int32_t open_sysmem_idx = -1;
+    bool draws = false;
+    uint32_t draw_records = 0u;
     std::vector<NmPm4PassProfileEntry> entries;
     ~PassProfileState() {
         if (armed) {
@@ -466,6 +468,19 @@ NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
     }
     slot_out = slot;
     return NM_EMIT_OK;
+}
+
+// Copies one u64 of GPU memory into the profile buffer.
+NmEmitStatus emit_prof_copy64(IbWriter &writer, uint64_t dst_va, uint64_t src_va) {
+    const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
+    const uint32_t pkt[5] = {
+        static_cast<uint32_t>(m2m0.value),
+        static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>(dst_va >> 32),
+        static_cast<uint32_t>(src_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>(src_va >> 32),
+    };
+    return writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 5);
 }
 
 uint16_t pack_rp_prof_flags(const NmRenderPassBeginPayload &rp, bool vsc, bool lrz) {
@@ -1448,6 +1463,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint32_t bin_vfd_attr_count = 0u;
         uint16_t bin_vfd_dst_regid[16]{};
         uint32_t prof_fs_stats = 0u;
+        uint32_t prof_draw_fs = 0u;     // fs_stats of the bound pipeline alone
+        bool prof_draw_blend = false;   // it blends or writes only some channels of colour 0
+        uint32_t prof_draw_tex = ~0u;   // table << 16 | descriptor it prefetches first
         // Framebuffer-fetch SB6_FS_TEX placement. The SP_UPDATE_CNTL(.fs_state = 1) written by
         // every emitted pipeline bind drops a CP_LOAD_STATE6_FRAG(SB6_FS_TEX) queued before it
         // (Mesa a6xx.xml SP_UPDATE_CNTL), so the load must follow each framebuffer-fetch bind.
@@ -2413,6 +2431,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     if (is_kill) fl |= (1u << 15u);
                     if (reads_fb) fl |= (1u << 25u);
+                    pstate.prof_draw_fs = f_reg | (h_reg << 6u) | (ilen << 17u) | (is_kill ? (1u << 15u) : 0u) |
+                                          (reads_fb ? (1u << 25u) : 0u);
+                    pstate.prof_draw_blend = (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u)
+                        ? (mrt_ext_ptr->mrts[0].blend_enable != 0u ||
+                           (mrt_ext_ptr->mrts[0].color_write_mask & 0xFu) != 0xFu)
+                        : (rp_pl.blend_enable != 0u || (rp_pl.color_write_mask & 0xFu) != 0xFu);
+                    pstate.prof_draw_tex = ~0u;
                     pstate.prof_fs_stats = fl | std::max(old_f, f_reg) |
                                            (std::max(old_h, h_reg) << 6u) |
                                            (std::max(old_i, ilen) << 17u);
@@ -3086,6 +3111,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 if (pstate.binning_only) return NM_EMIT_OK;
                 const uint8_t *cur_pf_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                if (prof_is_armed()) {
+                    NmFsPrefetchPayload seen{};
+                    std::memcpy(&seen, cur_pf_ptr, sizeof(seen));
+                    pstate.prof_draw_tex = (seen.count > 0u && seen.cmds[0].bindless != 0u && seen.cmds[0].tex_id < 8u)
+                        ? ((static_cast<uint32_t>(seen.cmds[0].tex_id) << 16) | seen.cmds[0].tex_bindless_id)
+                        : ~0u;
+                }
                 if (pstate.last_pf_valid &&
                     c.payload_bytes == pstate.last_pf_len &&
                     std::memcmp(cur_pf_ptr, batch_bytes + hdr.payload_offset + pstate.last_pf_off,
@@ -3619,6 +3651,57 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         t_prof_batch_site = false;
         if (st != NM_EMIT_OK) return st;
     }
+
+    // One draw of a direct pass between two timestamps and two pixel counts (NM_PM4_PROF_DRAWS_BIT).
+    auto emit_profiled_draw = [&](uint32_t idx) -> NmEmitStatus {
+        const uint32_t rec = t_prof.draw_records++;
+        const uint64_t rec_va = t_prof.ts_bo_va + NM_PM4_PROF_DRAW_OFFSET +
+                                static_cast<uint64_t>(rec) * NM_PM4_PROF_DRAW_BYTES;
+        const size_t pass_idx = static_cast<size_t>(t_prof.open_sysmem_idx);
+        NmPm4PassProfileEntry de{};
+        de.kind = 8u;
+        de.width = cur_pass_state.rt_w;
+        de.height = cur_pass_state.rt_h;
+        if (cur_pass_state.last_vp_valid) {
+            NmViewportScissorPayload vp{};
+            std::memcpy(&vp, batch_bytes + hdr.payload_offset + cur_pass_state.last_vp_off, sizeof(vp));
+            de.width = std::min(de.width, vp.scissor_w);
+            de.height = std::min(de.height, vp.scissor_h);
+        }
+        de.draws = static_cast<uint16_t>(t_prof.entries[pass_idx].draws - 1u);
+        de.tiles = static_cast<uint16_t>(pass_idx);
+        de.barriers_before = rec;
+        de.fs_stats = cur_pass_state.prof_draw_fs;
+        de.mrt = cur_pass_state.prof_draw_blend ? 1u : 0u;
+        const uint32_t tex = cur_pass_state.prof_draw_tex;
+        const bool has_tex = tex != ~0u && cur_pass_state.last_bl_valid[(tex >> 16) & 7u];
+        NmEmitStatus ds = writer.ensure_budget(48u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+        if (ds != NM_EMIT_OK) return ds;
+        if (has_tex) {
+            de.mrt |= 2u;
+            const uint64_t desc_va = cur_pass_state.last_bl_va[(tex >> 16) & 7u] + (tex & 0xFFFFu) * 64ULL;
+            ds = emit_prof_copy64(writer, rec_va + 32u, desc_va + 8u);
+            if (ds != NM_EMIT_OK) return ds;
+            ds = emit_prof_copy64(writer, rec_va + 40u, desc_va + 16u);
+            if (ds != NM_EMIT_OK) return ds;
+        }
+        ds = emit_oq_begin(writer, rec_va, true);
+        if (ds != NM_EMIT_OK) return ds;
+        ds = emit_prof_ts(writer, de.ts_start_slot);
+        if (ds != NM_EMIT_OK) return ds;
+        ds = emit_render_pass_inner_cmd(writer, idx, false, cur_pass_state);
+        if (ds != NM_EMIT_OK) return ds;
+        ds = writer.ensure_budget(24u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+        if (ds != NM_EMIT_OK) return ds;
+        ds = emit_oq_end(writer, rec_va);
+        if (ds != NM_EMIT_OK) return ds;
+        ds = emit_prof_ts(writer, de.ts_end_slot);
+        if (ds != NM_EMIT_OK) return ds;
+        ds = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false, .copy = false));
+        if (ds != NM_EMIT_OK) return ds;
+        t_prof.entries.push_back(de);
+        return NM_EMIT_OK;
+    };
 
     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
         const auto &cmd = commands[ci];
@@ -7823,6 +7906,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                      cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
                     auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
                     if (d < 65535u) d++;
+                    const auto &pe = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)];
+                    // Never close to the end of the command buffer: a pass cannot be split.
+                    if (t_prof.draws && t_prof.draw_records < NM_PM4_PROF_DRAWS && t_prof.entries.size() < 500u &&
+                        static_cast<uint64_t>(pe.width) * pe.height >= 2000000u && cur_pass_oq.slots.empty() &&
+                        writer.word_count() + 16384u < limits.max_dwords_per_ib) {
+                        st = emit_profiled_draw(ci);
+                        if (st != NM_EMIT_OK) return st;
+                        break;
+                    }
                 }
                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
                 if (st != NM_EMIT_OK) return st;
@@ -11357,6 +11449,9 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd
 }
 
 void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) {
+    const bool draws = (max_slots & NM_PM4_PROF_DRAWS_BIT) != 0u;
+    max_slots &= ~NM_PM4_PROF_DRAWS_BIT;
+    if (draws) max_slots = std::min<uint32_t>(max_slots, NM_PM4_PROF_DRAW_OFFSET / 8u);
     const bool now_armed = (ts_bo_va != 0ULL && max_slots >= 4u);
     if (!now_armed && nm::pm4::g_prof_armed_any.load(std::memory_order_relaxed) == 0u) {
         return;
@@ -11375,12 +11470,15 @@ void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) {
     nm::pm4::t_prof.batch_end_slot = UINT32_MAX;
     nm::pm4::t_prof.cur_barriers = 0u;
     nm::pm4::t_prof.open_sysmem_idx = -1;
+    nm::pm4::t_prof.draws = now_armed && draws;
+    nm::pm4::t_prof.draw_records = 0u;
     nm::pm4::t_prof.entries.clear();
 }
 
 uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
                                   uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
                                   uint32_t *out_batch_end_slot) {
+    nm::pm4::t_prof.draws = false;
     if (nm::pm4::t_prof.armed) {
         nm::pm4::t_prof.armed = false;
         nm::pm4::g_prof_armed_any.fetch_sub(1u, std::memory_order_relaxed);

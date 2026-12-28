@@ -373,6 +373,33 @@ struct NmPm4PassProfileEntry {
     fs_stats: u32,
 }
 
+/// See NM_PM4_PROF_DRAWS_BIT in pm4_a740_cabi.h.
+#[allow(dead_code)]
+const NM_PM4_PROF_DRAWS_BIT: u32 = 0x8000_0000;
+/// NM_PM4_PROF_DRAW_OFFSET in u64.
+#[allow(dead_code)]
+const PROF_DRAW_WORD: usize = (16384 - 64 * 64) / 8;
+
+/// One timed draw of a pass for the boot log: `place:pixels`, `+` when it blends, then the texture it reads (width x height, T tiled,
+/// U compressed, N linear, hardware format), fragment registers/length and microseconds. `record`: its eight u64 of the profile buffer.
+#[allow(dead_code)]
+fn prof_draw_text(p: &NmPm4PassProfileEntry, record: &[u64], us: f64) -> String {
+    let pixels = record[2].wrapping_sub(record[0]);
+    let pixels = if pixels > 99_999_999 { "?".to_string() } else { format!("{}k", pixels.div_ceil(1000)) };
+    let texture = if p.mrt & 2 != 0 {
+        // Words 2..5 of an A8XX descriptor (A8XX_TEX_MEMOBJ_2..5).
+        let (w2, w3, w4) = (record[4] as u32, (record[4] >> 32) as u32, record[5] as u32);
+        let lay = if w4 >> 6 != 0 { "U" } else if w4 & 3 != 0 { "T" } else { "N" };
+        format!(" {}x{}{}{}", w2 & 0x7fff, (w2 >> 15) & 0x7fff, lay, w3 & 0xff)
+    } else {
+        String::new()
+    };
+    format!(
+        "{}:{}{}{} f{}/{} {:.0}",
+        p.draws, pixels, if p.mrt & 1 != 0 { "+" } else { "" }, texture, p.fs_stats & 0x3f, (p.fs_stats >> 17) & 0xff, us
+    )
+}
+
 pub const NM_V2_OK: i32 = 0;
 pub const NM_V2_ERR_INVALID_ARG: i32 = -1;
 pub const NM_V2_ERR_BACKEND: i32 = -2;
@@ -11019,7 +11046,11 @@ fn batch_commit_impl(
             };
             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
             if prof_ts_va != 0 && frozen.command_count > 0 {
-                unsafe { nm_pm4_a740_profile_arm(prof_ts_va, 2048); }
+                #[cfg(all(target_os = "ios", not(test), not(feature = "host-mock")))]
+                let draws = if !prof_from_trigger && pass_rows::ON.load(std::sync::atomic::Ordering::Relaxed) { NM_PM4_PROF_DRAWS_BIT } else { 0 };
+                #[cfg(not(all(target_os = "ios", not(test), not(feature = "host-mock"))))]
+                let draws = 0u32;
+                unsafe { nm_pm4_a740_profile_arm(prof_ts_va, 2048 | draws); }
             }
             unsafe {
                 nm_pm4_a740_linear_fb_adapt_arm(
@@ -12035,7 +12066,7 @@ fn batch_commit_impl(
                     let mut sum_gaps = 0.0f64;
                     let mut prev_slot = b_start;
                     for e in &entries {
-                        if e.kind == 7 {
+                        if e.kind == 7 || e.kind == 8 {
                             continue;
                         }
                         if prev_slot != u32::MAX && e.ts_start_slot != u32::MAX {
@@ -12063,7 +12094,7 @@ fn batch_commit_impl(
                     #[cfg(target_os = "ios")]
                     if pass_rows::ON.load(std::sync::atomic::Ordering::Relaxed) {
                         drop(g2);
-                        pass_rows::report(&entries, total_us, sum_gaps, [prof_plan_us, prof_ser_us, prof_emit_us, prof_submit_us], &to_us);
+                        pass_rows::report(&entries, ts, total_us, sum_gaps, [prof_plan_us, prof_ser_us, prof_emit_us, prof_submit_us], &to_us);
                         return NM_V2_OK;
                     }
                     let sum_passes = sum_rp_gmem + sum_rp_sys + sum_cs + sum_cs_ind + sum_blit;
@@ -20219,6 +20250,22 @@ mod tests {
 }
 
 
+#[cfg(test)]
+#[test]
+fn a_timed_draw_as_text() {
+    let mut p = NmPm4PassProfileEntry { kind: 8, draws: 3, mrt: 3, fs_stats: 2 | (1 << 17), ..Default::default() };
+    let texture = (1220u64 | (2712 << 15)) | (0x30u64 << 32);
+    let mut record = [1000u64, 0, 1000 + 1220 * 2712, 0, texture, 0, 0, 0];
+    assert_eq!(prof_draw_text(&p, &record, 1500.4), "3:3309k+ 1220x2712N48 f2/1 1500");
+    record[5] = 3;
+    assert!(prof_draw_text(&p, &record, 1.0).contains("2712T48"));
+    record[5] = 0x4000_0003;
+    assert!(prof_draw_text(&p, &record, 1.0).contains("2712U48"));
+    p.mrt = 0;
+    record[2] = 0; // the GPU did not write the count
+    assert_eq!(prof_draw_text(&p, &record, 7.0), "3:? f2/1 7");
+}
+
 #[cfg(all(target_os = "ios", not(test), not(feature = "host-mock")))]
 mod pass_rows {
     //! Test images on iOS: every 8 seconds the GPU time of four submits that draw, as short rows for the boot log (the host
@@ -20236,6 +20283,7 @@ mod pass_rows {
     pub static ON: AtomicBool = AtomicBool::new(false);
     const SAMPLES: u32 = 4;
     const ROWS: usize = 4;
+    const DRAW_ROWS: usize = 4;
     struct Window {
         next: Option<Instant>,
         begun: u32,
@@ -20297,7 +20345,7 @@ mod pass_rows {
     }
 
     /// `cpu_us`: plan, serialize, emit, submit.
-    pub fn report(entries: &[NmPm4PassProfileEntry], total_us: f64, gaps_us: f64, cpu_us: [u64; 4], us_of: &dyn Fn(u32, u32) -> f64) {
+    pub fn report(entries: &[NmPm4PassProfileEntry], buf: &[u64], total_us: f64, gaps_us: f64, cpu_us: [u64; 4], us_of: &dyn Fn(u32, u32) -> f64) {
         let send = {
             let Ok(mut w) = WINDOW.lock() else { return };
             w.busy = None;
@@ -20305,6 +20353,8 @@ mod pass_rows {
             if total_us > w.heaviest_us {
                 w.heaviest_us = total_us;
                 w.rows = rows(entries, total_us, gaps_us, cpu_us, us_of);
+                w.rows.resize(ROWS, "-".to_string());
+                w.rows.extend(draw_rows(entries, buf, us_of));
             }
             if w.begun < SAMPLES {
                 return;
@@ -20322,6 +20372,25 @@ mod pass_rows {
                 unsafe { nm_v2_profile_row(i as u32, text.as_ptr()) };
             }
         }
+    }
+
+    /// The slowest draws of the submit's slowest large pass, two in a row (`prof_draw_text`).
+    fn draw_rows(e: &[NmPm4PassProfileEntry], buf: &[u64], us_of: &dyn Fn(u32, u32) -> f64) -> Vec<String> {
+        let time = |p: &NmPm4PassProfileEntry| us_of(p.ts_start_slot, p.ts_end_slot);
+        let has_draws = |i: usize| e.iter().any(|d| d.kind == 8 && d.tiles as usize == i);
+        let slowest = (0..e.len()).filter(|&i| e[i].kind == 2 && has_draws(i)).max_by(|&a, &b| time(&e[a]).total_cmp(&time(&e[b])));
+        let Some(pass) = slowest else { return Vec::new() };
+        let mut draws: Vec<_> = e.iter().filter(|d| d.kind == 8 && d.tiles as usize == pass).map(|d| (time(d), d)).collect();
+        draws.sort_by(|a, b| b.0.total_cmp(&a.0));
+        draws.truncate(DRAW_ROWS * 2);
+        let text: Vec<String> = draws
+            .iter()
+            .filter_map(|(us, d)| {
+                let at = super::PROF_DRAW_WORD + d.barriers_before as usize * 8;
+                Some(super::prof_draw_text(d, buf.get(at..at + 8)?, *us))
+            })
+            .collect();
+        text.chunks(2).map(|two| two.join(", ")).collect()
     }
 
     /// Row 0: ms of the submit, of its tile passes, direct passes, compute, copies and the gaps between them; passes, draws; CPU us;

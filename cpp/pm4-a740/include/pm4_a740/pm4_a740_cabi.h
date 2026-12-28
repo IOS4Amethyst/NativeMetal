@@ -214,8 +214,18 @@ void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
 #define NM_PM4_PROF_CTR_OFFSET 16384u
 #define NM_PM4_PROF_CTR_DWORDS 52u
 
+/* profile_arm: with this bit in max_slots, each of the first NM_PM4_PROF_DRAWS draws of a large direct pass is timed too (kind 8). The
+ * GPU then writes a record per draw at NM_PM4_PROF_DRAW_OFFSET: u64 [0] and [2] pixels painted before and after it, [4] and [5]
+ * words 2..5 of the descriptor of the texture it prefetches. Such a pass is slower: the GPU idles between its draws. */
+#define NM_PM4_PROF_DRAWS_BIT 0x80000000u
+#define NM_PM4_PROF_DRAWS 64u
+#define NM_PM4_PROF_DRAW_BYTES 64u
+#define NM_PM4_PROF_DRAW_OFFSET (NM_PM4_PROF_CTR_OFFSET - NM_PM4_PROF_DRAWS * NM_PM4_PROF_DRAW_BYTES)
+
+/* kind 8: width, height = scissor; draws = place in the pass; mrt bit0 = blends, bit1 = has a texture; tiles = the pass's entry;
+ * barriers_before = its record; fs_stats of this draw alone. */
 typedef struct NmPm4PassProfileEntry {
-    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT, 5=COMPUTE_INDIRECT, 6=VSC_BIN, 7=TILE_SUB */
+    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT, 5=COMPUTE_INDIRECT, 6=VSC_BIN, 7=TILE_SUB, 8=DRAW */
     uint32_t width;
     uint32_t height;
     uint16_t draws;

@@ -1196,6 +1196,52 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     nm_pm4_a740_result_free(&res);
 
+    // NM_PM4_PROF_DRAWS_BIT: each draw of a large direct pass is timed, its pixels are counted and its texture's descriptor is
+    // copied. Without the bit, and for a small pass, the draws are left alone.
+    for (int variant = 0; variant < 3; ++variant) {
+        const bool draws_on = variant != 1;
+        NmRenderPassBeginPayload big = rp;
+        if (variant != 2) {
+            big.render_width = 2048u;
+            big.render_height = 1024u;
+        }
+        std::vector<uint8_t> big_payload = payload;
+        std::memcpy(big_payload.data() + cmds[0].payload_offset, &big, sizeof(big));
+        const auto big_batch = build_batch(as_gen, cmds, ress, rels, {}, big_payload);
+        NmPm4EmitConfig big_cfg{1000000, 256, 1024, 128};
+        const uint64_t prof_va = 0x0000000177700000ULL;
+        nm_pm4_a740_profile_arm(prof_va, 2048u | (draws_on ? NM_PM4_PROF_DRAWS_BIT : 0u));
+        NmPm4SegmentedResult r2{};
+        assert(nm_pm4_a740_emit_batch(big_batch.data(), big_batch.size(), as_gen, &big_cfg, &r2) == NM_EMIT_OK);
+        NmPm4PassProfileEntry e[16]{};
+        uint32_t slots = 0u, bs = 0u, be = 0u;
+        const uint32_t n = nm_pm4_a740_profile_take(e, 16u, &slots, &bs, &be);
+        uint32_t timed = 0u, copies = 0u, counts = 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (e[i].kind != 8u) continue;
+            assert(e[i].draws == timed && e[i].barriers_before == timed && e[e[i].tiles].kind == 2u);
+            assert(e[i].width == 512u && e[i].height == 512u && (e[i].mrt & 2u) != 0u);
+            assert(e[i].ts_start_slot < e[i].ts_end_slot && e[i].ts_end_slot < NM_PM4_PROF_DRAW_OFFSET / 8u);
+            ++timed;
+        }
+        for (uint32_t i = 0u; i < r2.word_count;) {
+            const uint32_t h = r2.words[i];
+            const uint32_t cnt = (h >> 28u) == 7u ? (h & 0x3FFFu) : (h >> 28u) == 4u ? (h & 0x7Fu) : 0u;
+            if ((h >> 28u) == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                const uint64_t rec0 = prof_va + NM_PM4_PROF_DRAW_OFFSET;
+                const uint64_t dst = cnt >= 3u ? (r2.words[i + 2u] | (static_cast<uint64_t>(r2.words[i + 3u]) << 32)) : 0u;
+                const bool in_rec = dst >= rec0 && dst < rec0 + 2u * NM_PM4_PROF_DRAW_BYTES;
+                if (op == CP_MEM_TO_MEM && in_rec) ++copies;
+                if (op == CP_EVENT_WRITE7 && in_rec) ++counts;
+            }
+            i += 1u + cnt;
+        }
+        const uint32_t want = variant == 0 ? 2u : 0u;
+        assert(timed == want && copies == 2u * want && counts == 2u * want);
+        nm_pm4_a740_result_free(&r2);
+    }
+
     // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
     {
         NmRenderPassBeginPayload bad_rp = rp;
