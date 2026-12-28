@@ -1545,10 +1545,10 @@ static void nm_v2_send_row(mach_port_t service, uint32_t row, const char *line, 
 #endif
 static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = false) {
 #if TARGET_OS_IPHONE
-    constexpr uint32_t kMostRows = 20u;
+    constexpr uint32_t kMostRows = 19u;
     const char *prog = getprogname();
     const bool springBoard = prog && !strcmp(prog, "SpringBoard");
-    // In a test image SpringBoard has rows 0..15, nm_v2_profile_row 16..23 and 44..47 and the others 24..43.
+    // In a test image SpringBoard has rows 0..15, nm_v2_profile_row 16..23 and 44..47, _dropHiddenDraws 43 and the others 24..42.
     const uint32_t kMaxPerProcess = !nm_v2_trace_steps() ? 6u : springBoard ? 16u : kMostRows;
     static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
     static uint32_t sSeen[kMostRows];
@@ -11048,6 +11048,13 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
 
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
+    // NMV2CompositorCover.h: where the compositor's vertex function reads its float4 position. Stride 0: not such a function.
+    uint32_t _coverSlot;
+    uint32_t _coverOffset;
+    uint32_t _coverStride;
+    BOOL _coverLayoutInBuffer0;
+    BOOL _coverOpaque;      // hides what is under it
+    BOOL _coverRemovable;   // only its colours can be missed
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NMV2Function *_vertexFunction;
@@ -11923,6 +11930,16 @@ struct NMV2BindlessRefStorage {
     }
 };
 
+#include "NMV2CompositorCover.h"
+// Only the compositor's draws are looked at (its vertex functions are known), NM_V2_COVER=0 turns it off.
+static inline bool nm_v2_cover_on(void) {
+    static const bool sOn = []() {
+        const char *prog = getprogname(), *e = getenv("NM_V2_COVER");
+        return prog && !strcmp(prog, "backboardd") && !(e && e[0] == '0');
+    }();
+    return sOn;
+}
+
 struct NMV2RenderSlotTable {
     MTLViewport viewports[kNMV2MaxViewports];
     MTLScissorRect scissors[kNMV2MaxViewports];
@@ -12429,9 +12446,13 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Buffer *_visibilityResultBuffer; // retained in _cmdBuf->_retainedObjects
     MTLVisibilityResultMode _visibilityMode;
     NSUInteger _visibilityOffset;
+    std::vector<nm_v2_cover::Draw> _coverDraws; // the compositor's draws in this pass, for _dropHiddenDraws
+    uint32_t _coverUnread;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
+- (void)_noteCoverDraw:(const NmV2DrawBundle *)draw indexBuffer:(NMV2Buffer *)ib;
+- (void)_dropHiddenDraws;
 - (void)_flushViewportsAndScissors;
 - (void)_resetSubEncoderState;
 @end
@@ -34412,6 +34433,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+    _coverDraws.clear();    // what was drawn so far may be read after this
     if (!_ended && _cmdBuf && _cmdBuf->_batch) {
         // nm03 OPT-NM1: A fragment-only MTLBarrierScopeRenderTargets barrier (or textureBarrier)
         // synchronizes framebuffer-fetch reads inside GMEM without flushing to DDR (flush_cache=2
@@ -34497,6 +34519,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                              count:(NSUInteger)count
                        afterStages:(MTLRenderStages)after
                       beforeStages:(MTLRenderStages)before {
+    _coverDraws.clear();
     BOOL allColorAttachments = (resources != nullptr && count > 0 &&
                                 after == MTLRenderStageFragment &&
                                 before == MTLRenderStageFragment);
@@ -36545,6 +36568,109 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     return [self _flushDrawStateAndCommitDraw:nullptr];
 }
 
+static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t slot, const uint8_t **bytes, uint64_t *size) {
+    if (slot >= kNMV2MaxComputeBufferSlots) return false;
+    const uint8_t *base = nullptr;
+    if (__unsafe_unretained NMV2TransientBO *t = slots->vertexTransientBuffers[slot]) {
+        base = (const uint8_t *)t->_res.cpu_ptr;
+    } else if (__unsafe_unretained NMV2Buffer *b = slots->vertexBuffers[slot]) {
+        if ([b storageMode] == MTLStorageModeShared) base = (const uint8_t *)b->_res.cpu_ptr;
+    }
+    if (!base) return false;
+    *bytes = base + slots->vertexOffsets[slot];
+    *size = slots->vertexSizes[slot];
+    return true;
+}
+
+// Remembers a draw that was just recorded, if its corners can be worked out later.
+- (void)_noteCoverDraw:(const NmV2DrawBundle *)draw indexBuffer:(NMV2Buffer *)ib {
+    if (_ended || !_slots || !_pipeline || (uint64_t)_renderWidth * _renderHeight < 500000ull) return;
+    const uint32_t place = nm_v2_batch_pass_draw_count(_cmdBuf->_batch);
+    if (place == 0u) return;
+    // The pass was begun again: earlier draws are out of reach.
+    if (!_coverDraws.empty() && _coverDraws.back().ordinal >= place - 1u) _coverDraws.clear();
+    bool plain = _colorAttachments[0] && !_depthAttachment && !_stencilAttachment;
+    for (uint32_t i = 1u; i < 8u; ++i) plain = plain && !_colorAttachments[i];
+    __unsafe_unretained NMV2RenderPipelineState *pso = _pipeline;
+    const bool strip = draw->draw_prim_type == NM_PRIM_TRIANGLE_STRIP;
+    nm_v2_cover::Draw d = {};
+    const uint8_t *matrix = nullptr, *config = nullptr;
+    uint64_t matrixBytes = 0u, configBytes = 0u;
+    if (!plain || pso->_coverStride == 0u || !pso->_coverRemovable || draw->draw_instance_count != 1u ||
+        (!strip && draw->draw_prim_type != NM_PRIM_TRIANGLE_LIST) || _visibilityMode != MTLVisibilityResultModeDisabled ||
+        _viewportCount != 1u || _scissorCount > 1u || _passOpenGLModeEnabled || !_viewportTransformEnabled ||
+        _coverDraws.size() >= nm_v2_cover::kMaxDraws ||
+        !nm_v2_vertex_slot_bytes(_slots, 2u, &matrix, &matrixBytes) || matrixBytes < sizeof(d.matrix) ||
+        !nm_v2_vertex_slot_bytes(_slots, pso->_coverSlot, &d.positions, &d.positionBytes) ||
+        d.positionBytes < pso->_coverOffset ||
+        (pso->_coverLayoutInBuffer0 &&
+         (!nm_v2_vertex_slot_bytes(_slots, 0u, &config, &configBytes) || configBytes < 4u || config[2] != 0u))) {
+        ++_coverUnread;
+        return;
+    }
+    memcpy(d.matrix, matrix, sizeof(d.matrix));
+    d.positions += pso->_coverOffset;
+    d.positionBytes -= pso->_coverOffset;
+    d.stride = pso->_coverStride;
+    d.count = draw->draw_count;
+    d.first = draw->draw_vertex_start;
+    d.strip = strip;
+    if (ib) {
+        if ([ib storageMode] != MTLStorageModeShared || !ib->_res.cpu_ptr) {
+            ++_coverUnread;
+            return;
+        }
+        d.indices = (const uint8_t *)ib->_res.cpu_ptr + draw->draw_idx_offset;  // its range was checked when it was drawn
+        d.indexBytes = draw->draw_index_type == NM_INDEX_TYPE_UINT32 ? 4u : 2u;
+        d.first = draw->draw_vertex_offset;
+    }
+    d.opaque = pso->_coverOpaque && _cullMode == NM_CULL_NONE && _fillMode == 0u;
+    const MTLViewport &vp = _slots->viewports[0];
+    d.viewport[0] = (float)vp.originX;
+    d.viewport[1] = (float)vp.originY;
+    d.viewport[2] = (float)vp.width;
+    d.viewport[3] = (float)vp.height;
+    d.clip = {0, 0, (int32_t)_renderWidth, (int32_t)_renderHeight};
+    if (_scissorCount == 1u) {
+        const MTLScissorRect &sc = _slots->scissors[0];
+        const uint64_t x0 = MIN((uint64_t)sc.x, (uint64_t)_renderWidth), y0 = MIN((uint64_t)sc.y, (uint64_t)_renderHeight);
+        d.clip = {(int32_t)x0, (int32_t)y0, (int32_t)(x0 + MIN((uint64_t)sc.width, _renderWidth - x0)),
+                  (int32_t)(y0 + MIN((uint64_t)sc.height, _renderHeight - y0))};
+    }
+    d.ordinal = place - 1u;
+    _coverDraws.push_back(d);
+}
+
+- (void)_dropHiddenDraws {
+    uint32_t places[nm_v2_cover::kMaxDraws];
+    uint64_t pixels = 0u;
+    const uint32_t found = nm_v2_cover::hiddenDraws(_coverDraws.data(), (uint32_t)_coverDraws.size(), places, &pixels);
+    const uint32_t dropped = found ? nm_v2_batch_drop_pass_draws(_cmdBuf->_batch, places, found) : 0u;
+#if TARGET_OS_IPHONE
+    if (nm_v2_trace_steps()) {
+        static std::atomic<uint64_t> sPasses{0}, sDraws{0}, sDropped{0}, sPixels{0}, sUnread{0}, sNext{0};
+        const uint64_t passes = sPasses.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const uint64_t draws = sDraws.fetch_add(_coverDraws.size(), std::memory_order_relaxed) + _coverDraws.size();
+        const uint64_t gone = sDropped.fetch_add(dropped, std::memory_order_relaxed) + dropped;
+        const uint64_t mega = (sPixels.fetch_add(pixels, std::memory_order_relaxed) + pixels) / 1000000ull;
+        const uint64_t unread = sUnread.fetch_add(_coverUnread, std::memory_order_relaxed) + _coverUnread;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t next = sNext.load(std::memory_order_relaxed);
+        const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
+        if (service != MACH_PORT_NULL && now >= next &&
+            sNext.compare_exchange_strong(next, now + 8000000000ull, std::memory_order_relaxed)) {
+            char line[96];
+            snprintf(line, sizeof(line), "cover %llu passes: %llu of %llu draws left out, %llu Mpx; %llu unread", (unsigned long long)passes,
+                     (unsigned long long)gone, (unsigned long long)draws, (unsigned long long)mega, (unsigned long long)unread);
+            nm_v2_send_row(service, 43u, line, false);
+        }
+    }
+#endif
+    (void)dropped;
+    _coverUnread = 0u;
+    _coverDraws.clear();
+}
+
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount
@@ -36564,6 +36690,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+    if (nm_v2_cover_on()) [self _noteCoverDraw:&drawTail indexBuffer:nil];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -36674,7 +36801,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          _pipeline->_fsReflectedSlotMask[2] | _pipeline->_fsReflectedSlotMask[3]) == 0ULL &&
         _pipeline->_fsInlineSamplerCount == 0u && _pipeline->_fsArgbufTpPtrCount == 0u &&
         _pipeline->_fsFbFetchMask == 0u;
-    if (!nm_v2_disable_multi_draw() && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
+    if (!nm_v2_disable_multi_draw() && !nm_v2_cover_on() && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
         _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
         !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
         !_depthBiasDirty && !_depthStencilDirty &&
@@ -36774,6 +36901,7 @@ regularIndexed:
     drawTail.draw_prim_restart_flags = prFlags;
     drawTail.draw_prim_restart_index = _primitiveRestartIndex;
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+    if (nm_v2_cover_on()) [self _noteCoverDraw:&drawTail indexBuffer:ib];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -37258,6 +37386,7 @@ regularIndexed:
     _lastRecordedReadIbOff = 0ULL;
     _lastRecordedReadIbEnd = 0ULL;
     if (_cmdBuf && _cmdBuf->_batch) {
+        if (!_coverDraws.empty()) [self _dropHiddenDraws];
         const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
@@ -45560,6 +45689,33 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_vertexAttrCount = attrCount;
     for (uint32_t i = 0; i < attrCount; ++i) {
         pso->_vertexAttrs[i] = parsedAttrs[i];
+    }
+    if (nm_v2_cover_on()) {
+        NSString *name = vsFn->_name;
+        const bool generic = [name hasPrefix:@"fixed_vert_"] && [name hasSuffix:@"_gen"];
+        if (generic) {
+            pso->_coverSlot = 1u;       // CA's SurfaceVertex
+            pso->_coverStride = 48u;
+            pso->_coverLayoutInBuffer0 = YES;
+        } else if ([name hasPrefix:@"std_vert"] || ([name hasPrefix:@"fixed_vert_"] && [name hasSuffix:@"_spc"])) {
+            for (uint32_t i = 0; i < attrCount; ++i) {
+                const uint32_t b = parsedAttrs[i].buffer_index;
+                if (parsedAttrMetalLoc[i] != 0u || parsedAttrs[i].vertex_format != NM_VTX_FMT_FLOAT4 || b >= bindingCount ||
+                    bindingPerInstance[b] || (bindingDynamicStrideMask & (1u << b)) || bindingStrides[b] < 16u) continue;
+                pso->_coverSlot = bindingSlotMap[b];
+                pso->_coverOffset = parsedAttrs[i].offset;
+                pso->_coverStride = bindingStrides[b];
+            }
+        }
+        const bool discards = (fsFn->_fsLinkFlags & NM_LINK_FLAG_FS_HAS_KILL) != 0u || fsFn->_fsSmaskOutRegid < 0xfcu ||
+                              descriptor.isAlphaToCoverageEnabled || !descriptor.isRasterizationEnabled;
+        pso->_coverOpaque = !discards && pso->_fsFbFetchMask == 0u && pso->_descTemplate.sample_count <= 1u &&
+                            (pso->_hasMrtExt ? (pso->_mrtExt.mrt_count == 1u && !pso->_mrtExt.mrts[0].blend_enable &&
+                                                pso->_mrtExt.mrts[0].color_write_mask == 0xfu)
+                                             : (!pso->_descTemplate.blend_enable && pso->_descTemplate.color_write_mask == 0xfu));
+        // The vertex functions above only read, whatever their buffers are declared as.
+        pso->_coverRemovable = pso->_fsRwBufSlotMask == 0u && pso->_fsRwTexSlotMaskLo == 0u && pso->_fsRwTexSlotMaskHi == 0u &&
+                               pso->_descTemplate.sample_count <= 1u;
     }
     pso->_label = [descriptor.label copy];
 

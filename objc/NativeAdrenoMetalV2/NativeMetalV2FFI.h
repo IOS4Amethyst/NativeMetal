@@ -434,6 +434,9 @@ int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t col
 int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action);
 int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action);
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
+/* Draws of the open render pass, and taking some out by their place among them (0 is the first); returns how many were there. */
+uint32_t nm_v2_batch_pass_draw_count(NmV2CommandBatch *batch);
+uint32_t nm_v2_batch_drop_pass_draws(NmV2CommandBatch *batch, const uint32_t *places, uint32_t count);
 int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
 int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
                                          float width, float height, float znear, float zfar,

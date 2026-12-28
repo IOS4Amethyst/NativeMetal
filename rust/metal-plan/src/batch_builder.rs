@@ -2686,6 +2686,47 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// The first op after the BeginPass of the open render pass.
+    fn open_pass_start(&self) -> Option<usize> {
+        let id = self.active_pass_id;
+        (id != 0)
+            .then(|| self.ops.iter().rposition(|o| matches!(o, PlannedOp::BeginPass { pass_id, .. } if *pass_id == id)))
+            .flatten()
+            .map(|at| at + 1)
+    }
+
+    /// Number of draws recorded in the open render pass.
+    pub fn pass_draw_count(&self) -> u32 {
+        self.open_pass_start().map_or(0, |start| self.ops[start..].iter().filter(|o| is_draw_op(o)).count() as u32)
+    }
+
+    /// Takes draws out of the open render pass, by their place among its draws. The state set between them stays.
+    pub fn drop_pass_draws(&mut self, places: &[u32]) -> u32 {
+        let Some(start) = self.open_pass_start() else { return 0 };
+        let mut gone = Vec::with_capacity(places.len());
+        let mut place = 0u32;
+        for (at, op) in self.ops.iter().enumerate().skip(start) {
+            if is_draw_op(op) {
+                if places.contains(&place) {
+                    gone.push(at);
+                }
+                place += 1;
+            }
+        }
+        if gone.is_empty() {
+            return 0;
+        }
+        let mut at = 0usize;
+        self.ops.retain(|_| {
+            at += 1;
+            gone.binary_search(&(at - 1)).is_err()
+        });
+        for &mut (_, ref mut op_idx) in &mut self.ubo_patch_entries {
+            *op_idx -= gone.partition_point(|g| *g < *op_idx);
+        }
+        gone.len() as u32
+    }
+
     pub fn end_render_pass(&mut self) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
@@ -12146,6 +12187,51 @@ mod plan_arena_tests {
         let small = freeze_allocs(2, &mut warm);
         let large = freeze_allocs(12, &mut warm);
         assert_eq!(small, large, "freeze allocations must not grow with draw count");
+    }
+
+    #[test]
+    fn draws_are_taken_out_of_the_open_pass_only() {
+        let (_reg, t) = setup();
+        let mut plan = new_plan();
+        let color = [RenderPassAttachment {
+            texture: t.rt,
+            resolve_texture: None,
+            load_action: LoadAction::Clear,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        let draw = |p: &mut CommandPlan, first: u32| p.draw_primitives(PrimitiveType::TriangleList, first, 3, 1, 0).unwrap();
+        let firsts = |p: &CommandPlan| -> Vec<u32> {
+            p.ops
+                .iter()
+                .filter_map(|o| match o {
+                    PlannedOp::DrawPrimitives { vertex_start, .. } => Some(*vertex_start),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!((plan.pass_draw_count(), plan.drop_pass_draws(&[0])), (0, 0));
+        for pass in 0..2u32 {
+            plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Sysmem, 0, 0, false, 0).unwrap();
+            for i in 0..4 {
+                draw(&mut plan, pass * 10 + i);
+            }
+            if pass == 0 {
+                plan.end_render_pass().unwrap();
+            }
+        }
+        assert_eq!(plan.pass_draw_count(), 4);
+        // An uniform to be patched later, before the last draw, keeps its op.
+        let last = plan.ops.len() - 1;
+        let marked = plan.ops[last];
+        plan.ubo_patch_entries.push((1, last));
+        assert_eq!(plan.drop_pass_draws(&[2, 0, 9]), 2);
+        assert_eq!(firsts(&plan), [0, 1, 2, 3, 11, 13]);
+        assert_eq!(plan.ubo_patch_entries, [(1, last - 2)]);
+        assert_eq!(format!("{:?}", plan.ops[last - 2]), format!("{marked:?}"));
+        assert_eq!(plan.pass_draw_count(), 2);
+        plan.end_render_pass().unwrap();
+        assert_eq!((plan.pass_draw_count(), plan.drop_pass_draws(&[0])), (0, 0));
     }
 
     #[test]

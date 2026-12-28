@@ -693,6 +693,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     run_objc_header_test(repo_root, "nmv2_scanout_strips_test")
     run_objc_header_test(repo_root, "nmv2_compositor_ycbcr_test")
+    run_objc_header_test(repo_root, "nmv2_compositor_cover_test")
     run_pm4_a740_tests(repo_root)
     run_compiler_shim_tests(repo_root)
     return 0

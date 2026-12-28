@@ -5729,6 +5729,25 @@ pub extern "C" fn nm_v2_batch_set_visibility_result(
     })
 }
 
+/// Draws recorded in the open render pass; 0 also when there is none.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_pass_draw_count(batch: *mut NmV2CommandBatch) -> u32 {
+    if batch.is_null() {
+        return 0;
+    }
+    unsafe { &*batch }.plan.lock().map_or(0, |p| p.pass_draw_count())
+}
+
+/// Takes draws out of the open render pass, by their place among its draws (0 is the first). Returns how many were there.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_drop_pass_draws(batch: *mut NmV2CommandBatch, places: *const u32, count: u32) -> u32 {
+    if batch.is_null() || places.is_null() || count == 0 {
+        return 0;
+    }
+    let places = unsafe { core::slice::from_raw_parts(places, count as usize) };
+    unsafe { &*batch }.plan.lock().map_or(0, |mut p| p.drop_pass_draws(places))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_end_render_pass(batch: *mut NmV2CommandBatch) -> i32 {
     guard_ffi(|| {
