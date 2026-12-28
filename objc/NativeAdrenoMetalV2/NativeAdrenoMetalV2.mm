@@ -1500,7 +1500,7 @@ static os_log_t nm_v2_os_log(void) {
 // 0x8000|a<<7|b as two characters of it (48 rows of 95 characters, shared by all processes). Sent once each from a background queue,
 // because a message is some 50 round trips.
 static std::atomic<mach_port_t> gNmV2RefusalService{MACH_PORT_NULL};
-// The file trace-steps in the driver's bundle turns the test images' extra rows on (NMV2WallpaperTrace.h, nm_v2_time_msl_settings).
+// The file trace-steps in the driver's bundle turns the test images' extra rows on (NMV2WallpaperTrace.h, nm_v2_time_slow_msl).
 static bool nm_v2_trace_steps(void) {
 #if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
     static bool sOn = false;
@@ -42845,60 +42845,69 @@ static NSData *nm_v2_codegen_with_prebuilt_stdlib(NSData *source, NSString *args
 }
 #endif
 
-// kaud60: WebKit's GPU process stayed at 99% for a minute compiling the WebGL aquarium. iOS ships metal_stdlib prebuilt for Metal 1.1,
-// 2.0, 3.2, 4.0 and 4.1 only (GPUCompiler.framework, prebuilt_implicit_modules), see nm_v2_codegen_with_prebuilt_stdlib.
-// In a test image (trace-steps) the same tiny shader is compiled with and without them, a minute after the first real one, and the
-// times go to the boot log; so do the running totals of the real libraries and pipelines.
-static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) {
+#if TARGET_OS_IPHONE
+// kaud70: the 32 real libraries take 0.5 s each inside Apple's compiler, the tiny one 26 ms. The first real ones are told with size and
+// settings, and the slowest is kept so that nm_v2_time_slow_msl can compile it again with other settings.
+static os_unfair_lock gNmV2SlowMslLock = OS_UNFAIR_LOCK_INIT;
+static NSData *gNmV2SlowMslSource = nil;
+static NSString *gNmV2SlowMslArgs = nil;
+static uint64_t gNmV2SlowMslNs = 0;
+static void nm_v2_note_real_msl(NSData *source, NSString *args, uint64_t ns, bool prebuilt) {
+    if (!source || !args || !nm_v2_is_webkit_gpu() || !nm_v2_trace_steps()) return;
+    os_unfair_lock_lock(&gNmV2SlowMslLock);
+    if (ns > gNmV2SlowMslNs) {
+        gNmV2SlowMslNs = ns;
+        gNmV2SlowMslSource = source;
+        gNmV2SlowMslArgs = args;
+    }
+    os_unfair_lock_unlock(&gNmV2SlowMslLock);
+    static std::atomic<uint32_t> sSeen{0};
+    const uint32_t seen = sSeen.fetch_add(1u, std::memory_order_relaxed);
+    if (seen >= 4u) return;
+    // What all settings begin with is left out.
+    NSString *rest = [args stringByReplacingOccurrencesOfString:@"--driver-mode=metal -x metal " withString:@""];
+    rest = [rest stringByReplacingOccurrencesOfString:@"-fmetal-math-" withString:@""];
+    char line[96];
+    snprintf(line, sizeof(line), "msl%u %llu ms %lu B %s %.55s", seen, (unsigned long long)(ns / 1000000ull),
+             (unsigned long)source.length, prebuilt ? "pre" : "parsed", rest.UTF8String ?: "");
+    nm_v2_kernel_note_refusal(line, true);
+}
+#endif
+
+// Test images (trace-steps): a minute after the first real library, compile the slowest one again with other settings.
+// Known from kaud67 to kaud70: with the prebuilt metal_stdlib a tiny shader takes 26 ms, without it 2 to 5 s; iOS has it for Metal
+// 1.1, 2.0, 3.2, 4.0 and 4.1 only (GPUCompiler.framework, prebuilt_implicit_modules).
+static void nm_v2_time_slow_msl(void) {
 #if TARGET_OS_IPHONE
     static std::atomic<bool> sDone{false};
-    if (!args || !argsWithoutCache || !nm_v2_is_webkit_gpu() || !nm_v2_trace_steps() || sDone.exchange(true)) return;
+    if (!nm_v2_is_webkit_gpu() || !nm_v2_trace_steps() || sDone.exchange(true)) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        os_unfair_lock_lock(&gNmV2SlowMslLock);
+        NSData *slow = gNmV2SlowMslSource;
+        NSString *slowArgs = gNmV2SlowMslArgs;
+        os_unfair_lock_unlock(&gNmV2SlowMslLock);
+        if (!slow || !slowArgs) return;
+        NSData *empty = [@"#include <metal_stdlib>\n" dataUsingEncoding:NSUTF8StringEncoding];
         char line[96];
-        const char *text = argsWithoutCache.UTF8String ?: "";
-        const size_t length = strlen(text);
-        for (size_t at = 0, part = 0; at < length && part < 3; at += 60, ++part) {
-            snprintf(line, sizeof(line), "args%zu %.60s", part, text + at);
-            nm_v2_kernel_note_refusal(line, true);
-        }
-        NSString *dir = nm_v2_msl_modules_cache_dir();
-        snprintf(line, sizeof(line), "module dir %.60s", dir.length ? dir.fileSystemRepresentation : "none");
-        nm_v2_kernel_note_refusal(line, true);
-        static const char kPrebuilt[] = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/lib/clang/32023/"
-                                        "include/metal/prebuilt_implicit_modules/1MX7XRXRU9IGO/monolithic_metal.pcm";
-        const int fd = open(kPrebuilt, O_RDONLY | O_CLOEXEC);
-        snprintf(line, sizeof(line), "prebuilt open %d", fd >= 0 ? 0 : errno);
-        if (fd >= 0) (void)close(fd);
-        nm_v2_kernel_note_refusal(line, true);
-        auto withVersion = ^NSString *(NSString *version) {
-            NSMutableArray<NSString *> *words = [[argsWithoutCache componentsSeparatedByString:@" "] mutableCopy];
-            for (NSUInteger i = 0; i < words.count; ++i) {
-                if ([words[i] hasPrefix:@"-std="]) words[i] = [@"-std=" stringByAppendingString:version];
-            }
-            return [words componentsJoinedByString:@" "];
+        struct Again {const char *name; NSData *source; NSString *args;};
+        const Again agains[] = {
+            {"same", slow, slowArgs},
+            {"same settings, empty", empty, slowArgs},
+            {"-Os", slow, [slowArgs stringByAppendingString:@" -Os"]},
+            {"no invariance", slow, [slowArgs stringByReplacingOccurrencesOfString:@" -fpreserve-invariance" withString:@""]},
         };
-        struct Try {const char *name; NSString *args; bool prebuilt;};
-        const Try tries[] = {
-            {"prebuilt", argsWithoutCache, true}, {"prebuilt again", argsWithoutCache, true}, {"parsed", argsWithoutCache, false},
-            {"prebuilt 3.2", withVersion(@"metal3.2"), true}, {"prebuilt 3.1", withVersion(@"metal3.1"), true},
-        };
-        static const char kSource[] = "#include <metal_stdlib>\nusing namespace metal;\n"
-                                      "fragment float4 f(float4 p [[position]]) {return float4(sin(p.x));}\n";
-        for (const Try &t : tries) {
-            NSData *source = [NSData dataWithBytes:kSource length:sizeof(kSource) - 1u];
+        for (const Again &t : agains) {
             NSString *warnings = nil, *failure = nil;
             const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            NSData *made = t.prebuilt ? nm_v2_codegen_with_prebuilt_stdlib(source, t.args, &warnings)
-                : nm_v2_mtlcompiler_codegen(13u, nm_v2_msl_request(source, t.args.UTF8String ?: ""), &warnings, &failure);
-            snprintf(line, sizeof(line), "msl %s: %llu ms %.40s", t.name,
-                     (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000ull),
+            NSData *made = nm_v2_codegen_with_prebuilt_stdlib(t.source, t.args, &warnings);
+            const bool prebuilt = made != nil;
+            if (!made) made = nm_v2_mtlcompiler_codegen(13u, nm_v2_msl_request(t.source, t.args.UTF8String ?: ""), &warnings, &failure);
+            snprintf(line, sizeof(line), "slow msl %s: %llu ms %s %.30s", t.name,
+                     (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000ull), prebuilt ? "pre" : "parsed",
                      made.length ? "ok" : (failure.UTF8String ?: "nil"));
             nm_v2_kernel_note_refusal(line, true);
         }
     });
-#else
-    (void)args;
-    (void)argsWithoutCache;
 #endif
 }
 #endif
@@ -42932,7 +42941,7 @@ static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) 
     if (srcUtf8 && srcUtf8.length > 0) {
         NSString *cacheKeyArgs = nil;
         NSString *compileArgs = nm_v2_msl_compile_args(options, source, &cacheKeyArgs);
-        nm_v2_time_msl_settings(compileArgs, cacheKeyArgs);
+        nm_v2_time_slow_msl();
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
@@ -42997,11 +43006,13 @@ static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) 
         static std::mutex sPcmInitLock;
         const uint64_t codegenStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NSData *metallib = nil;
+        bool prebuiltStdlib = false;
         if (!sPcmReady.load(std::memory_order_acquire)) {
             NSString *modDir = nm_v2_msl_modules_cache_dir();
             if (modDir.length == 0) {
 #if TARGET_OS_IPHONE
                 metallib = nm_v2_codegen_with_prebuilt_stdlib(srcUtf8, compileArgs, &warnings);
+                prebuiltStdlib = metallib != nil;
 #endif
                 if (!metallib) metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
             } else {
@@ -43023,7 +43034,13 @@ static void nm_v2_time_msl_settings(NSString *args, NSString *argsWithoutCache) 
         } else {
             metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
         }
-        gNmV2WebCodegenNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - codegenStart, std::memory_order_relaxed);
+        const uint64_t codegenNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - codegenStart;
+        gNmV2WebCodegenNs.fetch_add(codegenNs, std::memory_order_relaxed);
+#if TARGET_OS_IPHONE
+        nm_v2_note_real_msl(srcUtf8, compileArgs, codegenNs, prebuiltStdlib);
+#else
+        (void)prebuiltStdlib;
+#endif
         if (metallib && metallib.length >= 4u) {
             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
             if (lib) {
