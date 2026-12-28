@@ -10208,6 +10208,7 @@ static void nm_v2_register_spi_protocols(void);
     // 0 = empty, 1 = being published, 2 = ready. Readers acquire on 2; the one publisher releases
     // after the descriptor words and VA are written, so no thread copies a half-written descriptor.
     std::atomic<uint8_t> _cachedA740DescState;
+    std::atomic<uint8_t> _displayPageState; // NMV2DisplayPage.h: 0 = not looked up, 1 = no, 2 = a page of the display
     uint32_t _tier2TexSlot;
     pid_t _responsiblePid;
     BOOL _isPvrtcEmulated;
@@ -12737,6 +12738,28 @@ static inline void nm_v2_sync_buffer_shadow_tex(NMV2Texture *tex) {
 // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
 // Detect direct writes to non-swapchain linear IOSurfaces so the compositor waits for GPU
 // retirement + cache invalidation before signaling scheduled/returning.
+#if TARGET_OS_IPHONE
+#include "NMV2DisplayPage.h"
+// Asks the kernel for the surface's name once per texture. Boot argument nm-pagewait=1 brings the wait back.
+static BOOL nm_v2_is_display_page(NMV2Texture *base) {
+    static const bool sPageWait = nm_v2_bootarg_set("nm-pagewait=1");
+    if (sPageWait) return NO;
+    uint8_t state = base->_displayPageState.load(std::memory_order_relaxed);
+    if (state == 0u) {
+        char name[64] = {};
+        CFTypeRef value = IOSurfaceCopyValue(base->_iosurface, CFSTR("IOSurfaceName"));
+        if (value) {
+            if (CFGetTypeID(value) != CFStringGetTypeID() ||
+                !CFStringGetCString((CFStringRef)value, name, sizeof(name), kCFStringEncodingUTF8)) name[0] = '\0';
+            CFRelease(value);
+        }
+        state = nm_v2_display_page_name(name) ? 2u : 1u;
+        base->_displayPageState.store(state, std::memory_order_relaxed);
+    }
+    return state == 2u;
+}
+#endif
+
 static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
     static const bool sDisableCaptureSync = []() {
@@ -12750,6 +12773,9 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
+#if TARGET_OS_IPHONE
+    if (nm_v2_is_window_server_proc() && nm_v2_is_display_page(base)) return NO;
+#endif
     return YES;
 }
 
