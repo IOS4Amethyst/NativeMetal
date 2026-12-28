@@ -207,7 +207,7 @@ static void collectCurtains(void) {    // main queue
 // screen (a layer may be scaled): "SBP" for anything 60..170 x 20..60 pt whose top is 2..30 pt down near the middle, "SBO" for anything
 // 3..12 pt big there (the dot), each with its class, its superlayer's class and its rectangle. "SBQ w<windows> l<layers> c<1: a limit was
 // reached> p<bars> o<dots>" says how much was looked at, so that nothing found means something.
-constexpr unsigned kFoundLines = 7;    // the count, four bars, two dots
+constexpr unsigned kFoundLines = 12;    // the count, four bars, two dots, five layers of the above-blanking window
 static char gFound[kFoundLines][64];
 static std::atomic<unsigned> gFoundUsed{0};
 static std::atomic<unsigned> gDotsSeen{0};    // main queue writes
@@ -275,6 +275,23 @@ static void collectPills(void) {    // main queue
             }
         }
     }
+    // What the above-blanking window holds (see clearAboveBlanking), in its own units: "SBR <class> <rectangle>".
+    if (Class above = objc_getClass("SBRecordingIndicatorAboveBlankingWindow"))
+        for (id window in windows) {
+            if (object_getClass(window) != above) continue;
+            unsigned depth = 0, seen = 0;
+            stack[depth++] = ((IdFn)objc_msgSend)(window, sel_registerName("layer"));
+            while (depth && seen++ < 40 && line < kFoundLines) {
+                id layer = stack[--depth];
+                const CGRect b = ((RectFn)objc_msgSend)(layer, sel_registerName("bounds"));
+                const CGRect r = ((ConvFn)objc_msgSend)(layer, sel_registerName("convertRect:toLayer:"), b, nil);
+                snprintf(gFound[line++], sizeof gFound[0], "SBR %.30s%s %d,%d,%d,%d", shortName(layer),
+                         ((BoolFn)objc_msgSend)(layer, sel_registerName("isHidden")) ? "-" : "", (int)r.origin.x, (int)r.origin.y, (int)r.size.width,
+                         (int)r.size.height);
+                NSArray *subs = (NSArray *)((IdFn)objc_msgSend)(layer, sel_registerName("sublayers"));
+                for (NSUInteger i = subs ? [subs count] : 0; i > 0 && depth < 128; --i) stack[depth++] = [subs objectAtIndex:i - 1];
+            }
+        }
     snprintf(gFound[0], sizeof gFound[0], "SBQ w%u l%u c%d p%u o%u", count, total, limit ? 1 : 0, bars, dots);
     gFoundUsed.store(line, std::memory_order_release);
     gDotsSeen.store(dots, std::memory_order_release);
@@ -595,6 +612,24 @@ static void curtainSetFrame(id self, SEL cmd, CGRect r) {((void (*)(id, SEL, CGR
 static void curtainSetBounds(id self, SEL cmd, CGRect r) {((void (*)(id, SEL, CGRect))gCurtainSetBounds)(self, cmd, r); pinCurtain(self);}
 static void curtainSetCenter(id self, SEL cmd, CGPoint p) {((void (*)(id, SEL, CGPoint))gCurtainSetCenter)(self, cmd, p); pinCurtain(self);}
 
+// The black bar below the hole while an app records (kaud90 to kaud98): SBRecordingIndicatorAboveBlankingWindow, a second recording
+// indicator SpringBoard keeps above everything, for while the display is blanked, drawn for the D94 island. kaud98 hid SpringBoard's
+// windows one by one; the bar went with this one. The usual dot, in its own window, stays, so this one is made clear.
+static IMP gAboveSetHidden = nullptr, gAboveLayout = nullptr;
+static void clearAboveBlanking(id window) {
+    id layer = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("layer"));
+    if (layer && ((float (*)(id, SEL))objc_msgSend)(layer, sel_registerName("opacity")) > 0.0f)
+        ((void (*)(id, SEL, float))objc_msgSend)(layer, sel_registerName("setOpacity:"), 0.0f);
+}
+static void aboveSetHidden(id self, SEL cmd, BOOL hidden) {
+    ((void (*)(id, SEL, BOOL))gAboveSetHidden)(self, cmd, hidden);
+    clearAboveBlanking(self);
+}
+static void aboveLayout(id self, SEL cmd) {
+    ((void (*)(id, SEL))gAboveLayout)(self, cmd);
+    clearAboveBlanking(self);
+}
+
 // Override on cls only: add the method if cls inherits it, else swap cls's own implementation. Returns the one to call through.
 static IMP overrideOn(Class cls, const char *name, IMP imp) {
     SEL sel = sel_registerName(name);
@@ -650,6 +685,11 @@ static void installHooks(void) {
         gCurtainSetBounds = overrideOn(curtainClass, "setBounds:", (IMP)curtainSetBounds);
         gCurtainSetCenter = overrideOn(curtainClass, "setCenter:", (IMP)curtainSetCenter);
         if (gCurtainSetFrame && gCurtainSetBounds && gCurtainSetCenter) bits |= 64;
+    }
+    if (Class above = objc_getClass("SBRecordingIndicatorAboveBlankingWindow")) {
+        gAboveSetHidden = overrideOn(above, "setHidden:", (IMP)aboveSetHidden);
+        gAboveLayout = overrideOn(above, "layoutSubviews", (IMP)aboveLayout);
+        if (gAboveSetHidden && gAboveLayout) bits |= 256;
     }
     gInstalled.store(bits, std::memory_order_release);
 }
