@@ -30,4 +30,24 @@ inline bool forceShaderInCompositor(const char *program, const char *disable, Ge
     return (get() & kForceYCbCrShader) != 0;
 }
 
+// The same in every other process: apps let QuartzCore draw a picture off the screen (Photos' thumbnails), through the same choice, and
+// got green and pink. The flag above cannot be used there, but the choice also needs "this is an Apple1 GPU", which
+// CA::OGL::new_metal_context asks once and keeps as bit 0 of its limits. Only that question is answered with NO; everybody else
+// (CoreImage, RenderBox, the posters, QuartzCore's other questions) still hears YES. It is told by what the caller does with the
+// answer: the four instructions after the call put it into bit 0. Unknown code (another iOS version) keeps the old answer.
+// Bit 0 has four other readers in 24A446: PVRTC images, the 10-bit packed format 562, one capability asked for afterwards and the
+// largest row of a partial upload (then the device's own limit); none of them is something the Adreno has.
+// NM_V2_CA_YCBCR_SHADER=0 turns this off as well.
+inline bool rendererAsksForAppleVideoTextures(const char *program, const char *disable, const void *returnAddress) {
+    static const uint32_t kKeepAsBit0[4] = {
+        0xb94e2ea8u,  // ldr w8, [x21, #0xe2c]
+        0x121f7908u,  // and w8, w8, #0xfffffffe
+        0x2a000108u,  // orr w8, w8, w0
+        0xb90e2ea8u,  // str w8, [x21, #0xe2c]
+    };
+    if (!program || !returnAddress || strcmp(program, "backboardd") == 0) return false;
+    if (disable && disable[0] == '0') return false;
+    return memcmp(returnAddress, kKeepAsBit0, sizeof(kKeepAsBit0)) == 0;
+}
+
 }  // namespace nm_v2_ycbcr

@@ -128,6 +128,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <pthread/qos.h>
 #include <algorithm>
 #include <atomic>
+#include "NMV2CompositorYCbCr.h"
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -38340,6 +38341,20 @@ static BOOL nm_v2_address_in_renderbox(const void *returnAddress) {
                sText.load(std::memory_order_relaxed) < size;
 }
 
+// See NMV2CompositorYCbCr.h: a QuartzCore renderer in an app converts video colours in its shader when it hears NO here.
+static BOOL nm_v2_renderer_wants_raw_video(const void *returnAddress) {
+#if defined(__arm64__)
+    if (!nm_v2_ycbcr::rendererAsksForAppleVideoTextures(getprogname(), getenv("NM_V2_CA_YCBCR_SHADER"),
+                                                        ptrauth_strip(returnAddress, ptrauth_key_return_address))) return NO;
+    static std::atomic<bool> sTold{false};
+    if (!sTold.exchange(true, std::memory_order_relaxed)) nm_v2_kernel_note_refusal("video colours: renderer converts");
+    return YES;
+#else
+    (void)returnAddress;
+    return NO;
+#endif
+}
+
 // WebGL 2: iOS 27's ANGLE answers rx::DisplayMtl::getMaxSupportedESVersion() with supportsFamily:Apple4 ? 3.0 : 2.0, so Safari
 // had no "webgl2" at all. OpenGL ES 3.0 needs none of Apple4's tile hardware. ANGLE asks for Apple4 in three more places (two
 // features and one cap) and those must keep hearing NO, so the question is told by what the caller does with the answer: the
@@ -38954,6 +38969,7 @@ static BOOL nm_v2_angle_asks_for_es3(const void *returnAddress) {
         // iOS/iPadOS 27: CoreImage (CIMetalDeviceIsSupported) requires Apple2 and QuartzCore/Poster
         // extensions require Apple1..3.
         case MTLGPUFamilyApple1:
+            return !nm_v2_renderer_wants_raw_video(__builtin_extract_return_addr(__builtin_return_address(0)));
         case MTLGPUFamilyApple2:
             return YES;
         case MTLGPUFamilyApple3:
@@ -46771,7 +46787,6 @@ static Class nm_v2_metal_device_class(void) {
 
 // GPU hand-off server for the display driver (sheng-fb-gpu=1): the render server's frames reach the scanout by GPU blit.
 #include "NMV2ScanoutServer.h"
-#include "NMV2CompositorYCbCr.h"
 #include "NMV2SpringBoardShape.h"
 #include "NMV2WallpaperTrace.h"
 
