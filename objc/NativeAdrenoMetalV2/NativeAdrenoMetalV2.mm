@@ -3532,11 +3532,6 @@ struct NMV2BufVaEntry {
     std::atomic<uint64_t> _mallocReliefDeadlineNs;
     std::atomic<bool> _mallocReliefPending;
     id<MTLCommandQueue> _internalUploadQueue; // cached internal upload queue for tiled replaceRegion:
-    // Converted copies of video pictures (NMV2CompositorYCbCr.h). The lock may be held over a submit; dealloc must not take it.
-    NMV2Lock _ycbcrLock;
-    id<MTLComputePipelineState> _ycbcrToRgbPso;
-    BOOL _ycbcrPsoFailed;
-    NSMutableArray *_ycbcrRgbCache; // NMV2YcbcrRgbEntry, last used at the end
     // Tier 2 Argument Buffer global bindless heaps:
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
     //   SP_BINDLESS_BASE[3] =  4,096 x 64B sampler descriptors (256 KiB)
@@ -10156,8 +10151,6 @@ static void nm_v2_register_spi_protocols(void);
     MTLTextureDescriptor *_desc;
     NMV2Buffer *_parentBuffer; // Non-nil when aliasing a parent NMV2Buffer (#179.4)
     NMV2Texture *_parentTexture; // Non-nil for texture views (Layer 6B)
-    NMV2Texture *_ycbcrSourceTex; // Non-nil when this is the RGB copy of a video picture: the raw texture
-    id _ycbcrRgbEntry;            // NMV2YcbcrRgbEntry
     NMV2Heap *_heap; // Non-nil when sub-allocated from NMV2Heap (Layer 6C)
     NSUInteger _heapOffset;
     uint64_t _heapAllocSize;
@@ -12071,7 +12064,6 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
     NMV2BackendBox *_backendBox;
     NMV2CommandQueue *_queue;
-    uint64_t _cbSeqId; // unique per process, never 0
     NmV2CommandBatch *_batch;
     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
     BOOL _renderSlotTableInUse;
@@ -14491,8 +14483,6 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (instancetype)initWithIOSurface:(IOSurfaceRef)ioSurface label:(NSString *)label;
 @end
 
-static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb);
-
 @implementation NMV2Texture
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalTexture"; }
 - (instancetype)init {
@@ -14587,7 +14577,6 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
-    if (__builtin_expect(self->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(self, nil);
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
     if (slot == 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -16275,8 +16264,6 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_gpuReadOnly = _gpuReadOnly;
     view->_isImmutableGpuRo = _isImmutableGpuRo;
     view->_wsUbwcCandidate = _wsUbwcCandidate;
-    view->_ycbcrSourceTex = _ycbcrSourceTex;
-    view->_ycbcrRgbEntry = _ycbcrRgbEntry;
 
     uint8_t childSwiz[4]{};
     nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
@@ -16353,8 +16340,6 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_gpuReadOnly = _gpuReadOnly;
     view->_isImmutableGpuRo = _isImmutableGpuRo;
     view->_wsUbwcCandidate = _wsUbwcCandidate;
-    view->_ycbcrSourceTex = _ycbcrSourceTex;
-    view->_ycbcrRgbEntry = _ycbcrRgbEntry;
     memcpy(view->_swizzle, _swizzle, sizeof(view->_swizzle));
     return view;
 }
@@ -16572,8 +16557,6 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     }
     _iosurfaceShadowRoot = nil;
     _plane1ShadowRoot = nil;
-    _ycbcrSourceTex = nil;
-    _ycbcrRgbEntry = nil;
     if (_iosurface) {
         if (_iosurfaceUseCounted) {
             IOSurfaceDecrementUseCount(_iosurface);
@@ -23820,8 +23803,6 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_deviceState = st;
     cb->_backendBox = st->_backendBox;
     cb->_queue = self;
-    static std::atomic<uint64_t> sNextCbSeqId{1ULL};
-    cb->_cbSeqId = sNextCbSeqId.fetch_add(1ULL, std::memory_order_relaxed);
     cb->_status = MTLCommandBufferStatusNotEnqueued;
     cb->_retainedReferences = YES;
     // R7: Lazy-allocate rarely-used per-CB ObjC collections on first insert (nil-safe on all readers),
@@ -29815,7 +29796,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
         nm_v2_try_promote_ws_ubwc_texture(d, (uint64_t)(uintptr_t)_cmdBuf, "blit");
     }
-    if (__builtin_expect(s->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(s, _cmdBuf);
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -31488,7 +31468,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
-    if (__builtin_expect(s->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(s, _cmdBuf);
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
@@ -32634,7 +32613,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
         nm_v2_try_promote_ws_ubwc_texture(t, (uint64_t)(uintptr_t)_cmdBuf, "cs");
     }
-    if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
     if (_boundTextures[index] == t) return;
     _boundTextures[index] = t;
     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
@@ -32773,7 +32751,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
         NMV2Texture *t = (NMV2Texture *)resource;
         if (t->_res.token_id == 0) return;
-        if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
     } else {
         return;
@@ -35091,7 +35068,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
     if (_slots->vertexTextures[index] == t) return;
     _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
@@ -35276,7 +35252,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
@@ -37174,7 +37149,6 @@ regularIndexed:
         }
     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
         if (t->_res.token_id != 0) {
-            if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
             const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
                                     t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
                                     t->_parentBuffer || t->_parentTexture);
@@ -38331,199 +38305,6 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 @end
 
 // ============================================================================
-// RGB copies of video pictures bound as one texture (formats 500..505), see NMV2CompositorYCbCr.h
-// ============================================================================
-@interface NMV2YcbcrRgbEntry : NSObject {
-@public
-    uint32_t _surfId;
-    uint32_t _width;
-    uint32_t _height;
-    uint16_t _ycbcrFmt;
-    NMV2Texture *_rgbTex;
-    // Written under _ycbcrLock; the first look at them takes no lock.
-    std::atomic<uint32_t> _lastSeed;
-    std::atomic<uint64_t> _lastHash;
-    std::atomic<uint64_t> _lastCbSeq; // the command buffer that looked last: one look per command buffer is enough
-    std::atomic<bool> _forceRefresh;
-    std::atomic<bool> _hasConverted;
-    __weak NMV2CommandQueue *_lastQueue; // guarded by _ycbcrLock
-}
-@end
-@implementation NMV2YcbcrRgbEntry
-@end
-
-static nm_v2_ycbcr::Matrix nm_v2_ycbcr_matrix(IOSurfaceRef surf, uint32_t width, uint32_t height) {
-    nm_v2_ycbcr::Matrix matrix = (width >= 1280u || height >= 720u) ? nm_v2_ycbcr::kBT709 : nm_v2_ycbcr::kBT601;
-    CFTypeRef value = IOSurfaceCopyValue(surf, CFSTR("IOSurfaceYCbCrMatrix"));
-    if (!value) return matrix;
-    if (CFGetTypeID(value) == CFStringGetTypeID()) {
-        if (CFEqual(value, CFSTR("ITU_R_709_2"))) matrix = nm_v2_ycbcr::kBT709;
-        else if (CFEqual(value, CFSTR("ITU_R_601_4"))) matrix = nm_v2_ycbcr::kBT601;
-        else if (CFEqual(value, CFSTR("ITU_R_2020"))) matrix = nm_v2_ycbcr::kBT2020;
-        else if (CFEqual(value, CFSTR("SMPTE_240M_1995"))) matrix = nm_v2_ycbcr::kSMPTE240M;
-    }
-    CFRelease(value);
-    return matrix;
-}
-
-static uint64_t nm_v2_ycbcr_fingerprint(NMV2Texture *tex) {
-    NMV2Texture *src = tex->_ycbcrSourceTex;
-    NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
-    const uint64_t bpp = (entry->_ycbcrFmt == NM_FMT_YCBCR_P010) ? 2ULL : 1ULL;
-    return nm_v2_ycbcr::lumaFingerprint((const uint8_t *)(uintptr_t)src->_physRange.cpuBaseAddr, src->_physRange.byteExtent,
-                                        IOSurfaceGetBytesPerRowOfPlane(tex->_iosurface, 0), entry->_width * bpp, entry->_height);
-}
-
-static id<MTLComputePipelineState> nm_v2_get_ycbcr_to_rgb_pso(id<MTLDevice> device, NMV2DeviceState *st) {
-    NMV2_LOCK_RAW(st->_ycbcrLock) {
-        if (st->_ycbcrToRgbPso || st->_ycbcrPsoFailed) return st->_ycbcrToRgbPso;
-    }
-    NSError *err = nil; // compiled without the lock: this can take a while
-    id<MTLLibrary> lib = [device newLibraryWithSource:@(nm_v2_ycbcr::kConvertSource) options:nil error:&err];
-    id<MTLFunction> fn = [lib newFunctionWithName:@"nm_ycbcr_to_rgb"];
-    id<MTLComputePipelineState> pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
-    NMV2_LOCK_RAW(st->_ycbcrLock) {
-        if (st->_ycbcrToRgbPso || st->_ycbcrPsoFailed) return st->_ycbcrToRgbPso;
-        st->_ycbcrToRgbPso = pso;
-        st->_ycbcrPsoFailed = (pso == nil);
-    }
-    nm_v2_kernel_note_refusal(pso ? "video colours: driver converts" : "video colours: no conversion shader");
-    if (!pso) nm_v2_oslog_err("video colour shader failed: %s", err ? (err.localizedDescription.UTF8String ?: "unknown") : "unknown");
-    return pso;
-}
-
-// Brings the RGB copy up to date before `callerCb` (nil: unknown) uses it.
-static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
-    NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
-    if (!entry || !tex->_ycbcrSourceTex || !tex->_iosurface) return;
-    const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
-    const auto current = [&]() -> BOOL {
-        return entry->_hasConverted.load(std::memory_order_acquire) && !entry->_forceRefresh.load(std::memory_order_acquire);
-    };
-    if (cbSeq != 0ULL && current() && entry->_lastCbSeq.load(std::memory_order_relaxed) == cbSeq) return;
-    id<MTLDevice> device = tex->_device;
-    NMV2DeviceState *st = nm_v2_state(device);
-    if (!st) return;
-    id<MTLComputePipelineState> pso = nm_v2_get_ycbcr_to_rgb_pso(device, st);
-    id<MTLCommandQueue> q = pso ? [st _internalUploadQueueForDevice:device] : nil;
-    if (!q) return;
-
-    NMV2_LOCK_RAW(st->_ycbcrLock) {
-        const uint32_t seed = IOSurfaceGetSeed(tex->_iosurface);
-        const uint64_t hash = nm_v2_ycbcr_fingerprint(tex);
-        NMV2CommandQueue *lastQueue = entry->_lastQueue;
-        if (callerCb) entry->_lastQueue = callerCb->_queue;
-        if (current() && hash != 0ULL && entry->_lastSeed.load(std::memory_order_relaxed) == seed &&
-            entry->_lastHash.load(std::memory_order_relaxed) == hash) {
-            if (cbSeq != 0ULL) entry->_lastCbSeq.store(cbSeq, std::memory_order_relaxed);
-            return;
-        }
-        // Command buffers that read the old picture go to the GPU first. A new copy has no readers.
-        if (entry->_hasConverted.load(std::memory_order_acquire) && lastQueue && (id<MTLCommandQueue>)lastQueue != q) {
-            [lastQueue _waitForPendingSubmissions];
-        }
-        const OSType fourcc = IOSurfaceGetPixelFormat(tex->_iosurface);
-        const bool fullRange = (fourcc == 0x34323066u /* '420f' */ || fourcc == 0x78663230u /* 'xf20' */);
-        const nm_v2_ycbcr::ConvertParams params = nm_v2_ycbcr::convertParams(
-            nm_v2_ycbcr_matrix(tex->_iosurface, entry->_width, entry->_height), entry->_ycbcrFmt == NM_FMT_YCBCR_P010, fullRange,
-            entry->_width, entry->_height);
-        NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (!enc) return;
-        [enc setComputePipelineState:pso];
-        [enc setTexture:tex->_ycbcrSourceTex atIndex:0];
-        [enc setTexture:entry->_rgbTex atIndex:1];
-        [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake((entry->_width + 15u) / 16u, (entry->_height + 7u) / 8u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(16u, 8u, 1u)];
-        [enc endEncoding];
-        // In the kernel's queue before the caller's work, but without waiting for the GPU. A surface with a shadow copy goes
-        // through the submit thread, hence the wait for that.
-        [(NMV2CommandQueue *)q _commitBuffer:cb preferInline:YES];
-        [(NMV2CommandQueue *)q _waitForPendingSubmissions];
-        entry->_lastSeed.store(seed, std::memory_order_relaxed);
-        entry->_lastHash.store(hash, std::memory_order_relaxed);
-        entry->_lastCbSeq.store(cbSeq, std::memory_order_relaxed);
-        entry->_forceRefresh.store(false, std::memory_order_release);
-        entry->_hasConverted.store(true, std::memory_order_release);
-    }
-}
-
-// Returns a texture that looks like `src` to the client and samples as RGB, or `src` when that is not possible.
-static NMV2Texture *nm_v2_wrap_ycbcr_rgb_texture(id<MTLDevice> device, NMV2DeviceState *st, MTLTextureDescriptor *desc,
-                                                 IOSurfaceRef iosurface, uint16_t ycbcrFmt, NMV2Texture *src) {
-    if (!src || !nm_v2_get_ycbcr_to_rgb_pso(device, st)) return src;
-    const uint32_t surfId = IOSurfaceGetID(iosurface);
-    const uint32_t w = (uint32_t)desc.width, h = (uint32_t)desc.height;
-    const BOOL tenBit = (ycbcrFmt == NM_FMT_YCBCR_P010);
-    const MTLPixelFormat rgbFormat = tenBit ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
-
-    NMV2YcbcrRgbEntry *entry = nil;
-    NMV2_LOCK_RAW(st->_ycbcrLock) {
-        for (NSUInteger i = st->_ycbcrRgbCache.count; surfId != 0u && i-- > 0;) {
-            NMV2YcbcrRgbEntry *e = st->_ycbcrRgbCache[i];
-            if (e->_surfId != surfId || e->_width != w || e->_height != h || e->_ycbcrFmt != ycbcrFmt) continue;
-            entry = e;
-            [st->_ycbcrRgbCache removeObjectAtIndex:i];
-            [st->_ycbcrRgbCache addObject:e];
-            break;
-        }
-    }
-    if (!entry) {
-        MTLTextureDescriptor *rgbDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rgbFormat width:w height:h
-                                                                                      mipmapped:NO];
-        rgbDesc.storageMode = MTLStorageModeShared;
-        rgbDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        NMV2Texture *rgbTex = (NMV2Texture *)[device newTextureWithDescriptor:rgbDesc];
-        if (!rgbTex) return src;
-        entry = [[NMV2YcbcrRgbEntry alloc] init];
-        entry->_surfId = surfId;
-        entry->_width = w;
-        entry->_height = h;
-        entry->_ycbcrFmt = ycbcrFmt;
-        entry->_rgbTex = rgbTex;
-    }
-
-    NMV2Texture *wrapped = (NMV2Texture *)[entry->_rgbTex newTextureViewWithPixelFormat:rgbFormat
-                                                                           textureType:MTLTextureType2D
-                                                                                levels:NSMakeRange(0, 1)
-                                                                                slices:NSMakeRange(0, 1)
-                                                                               swizzle:desc.swizzle];
-    if (!wrapped) return src;
-    // The client's swizzle belongs to the copy, not to the picture the shader reads.
-    for (int c = 0; c < 4; ++c) src->_swizzle[c] = entry->_rgbTex->_swizzle[c];
-    wrapped->_ycbcrSourceTex = src;
-    wrapped->_ycbcrRgbEntry = entry;
-    wrapped->_desc = [desc copy];
-    CFRetain(iosurface);
-    wrapped->_iosurface = iosurface;
-    wrapped->_iosurfacePlane = 0;
-    wrapped->_gpuReadOnly = YES;
-    if (entry->_hasConverted.load(std::memory_order_acquire)) {
-        entry->_forceRefresh.store(true, std::memory_order_release); // a recycled surface: look again at the first use
-    } else {
-        nm_v2_refresh_ycbcr_rgb_texture(wrapped, nil);
-        if (!entry->_hasConverted.load(std::memory_order_acquire)) return src;
-        NMV2_LOCK_RAW(st->_ycbcrLock) {
-            if (surfId != 0u) {
-                if (!st->_ycbcrRgbCache) st->_ycbcrRgbCache = [[NSMutableArray alloc] init];
-                [st->_ycbcrRgbCache addObject:entry];
-            }
-            // Keep at most 16 copies and 32 MB; one that is still in use lives on with its texture.
-            uint64_t bytes = 0ULL;
-            for (NSUInteger i = st->_ycbcrRgbCache.count, kept = 0; i-- > 0;) {
-                bytes += ((NMV2YcbcrRgbEntry *)st->_ycbcrRgbCache[i])->_rgbTex->_res.size_bytes;
-                if (++kept > 16u || (kept > 1u && bytes > (32ULL << 20))) {
-                    [st->_ycbcrRgbCache removeObjectsInRange:NSMakeRange(0, i + 1u)];
-                    break;
-                }
-            }
-        }
-    }
-    return wrapped;
-}
-
-// ============================================================================
 // Dynamic _MTLDevice Subclass Methods (WindowServer / CoreAnimation / MPS SPIs)
 // ============================================================================
 static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
@@ -38537,27 +38318,46 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 #if !TARGET_OS_OSX
+// Whether a return address lies in the framework that defines the class `className`. Each caller passes its own `cache`.
+struct NMV2ImageText {
+    std::atomic<uintptr_t> start{0};
+    std::atomic<unsigned long> size{0};
+};
+static BOOL nm_v2_address_in_image_of_class(const char *className, NMV2ImageText &cache, const void *returnAddress) {
+    unsigned long size = cache.size.load(std::memory_order_acquire);
+    if (size == 0) {
+        Class cls = objc_getClass(className); // nil until the process loads the framework: look again next time
+        Dl_info info{};
+        if (!cls || !dladdr((__bridge const void *)cls, &info) || !info.dli_fbase) return NO;
+        unsigned long found = 0;
+        const uint8_t *text = getsegmentdata(reinterpret_cast<const struct mach_header_64 *>(info.dli_fbase), "__TEXT", &found);
+        if (!text || found == 0) return NO;
+        cache.start.store(reinterpret_cast<uintptr_t>(text), std::memory_order_relaxed);
+        cache.size.store(found, std::memory_order_release);
+        size = found;
+    }
+    return reinterpret_cast<uintptr_t>(ptrauth_strip(returnAddress, ptrauth_key_return_address)) -
+               cache.start.load(std::memory_order_relaxed) < size;
+}
+
 // RenderBox (SwiftUI's renderer) counts supportsFamily: up from Apple1 and, from Apple3 on, gives its layers two of Apple's
 // two-plane formats: 542 (RB::ColorMode::pixel_format, '_RB4' surfaces) and 550 (RB::ColorMode::layer_format). The Adreno has
 // neither, so those textures were nil and widgets lost what the layers held. At Apple2 it takes BGRA8 and RGBA16Float and
 // keeps everything else it does on an Apple GPU. QuartzCore and the poster extensions still hear Apple3.
 static BOOL nm_v2_address_in_renderbox(const void *returnAddress) {
-    static std::atomic<uintptr_t> sText{0};
-    static std::atomic<unsigned long> sTextSize{0};
-    unsigned long size = sTextSize.load(std::memory_order_acquire);
-    if (size == 0) {
-        Class device = objc_getClass("RBDevice"); // nil until the process loads RenderBox: look again next time
-        Dl_info info{};
-        if (!device || !dladdr((__bridge const void *)device, &info) || !info.dli_fbase) return NO;
-        unsigned long found = 0;
-        const uint8_t *text = getsegmentdata(reinterpret_cast<const struct mach_header_64 *>(info.dli_fbase), "__TEXT", &found);
-        if (!text || found == 0) return NO;
-        sText.store(reinterpret_cast<uintptr_t>(text), std::memory_order_relaxed);
-        sTextSize.store(found, std::memory_order_release);
-        size = found;
-    }
-    return reinterpret_cast<uintptr_t>(ptrauth_strip(returnAddress, ptrauth_key_return_address)) -
-               sText.load(std::memory_order_relaxed) < size;
+    static NMV2ImageText sText;
+    return nm_v2_address_in_image_of_class("RBDevice", sText, returnAddress);
+}
+
+// Tungsten draws the Photos grid. It first asks for a 420 picture as one texture of format 500 or 505 and expects RGB from it. When
+// that texture is nil it takes the planes as R8 and RG8 (R16/RG16) and converts in its own shader (24A446:
+// PXGCreateMetalTexturesFromIOSurface and ...FromPixelBuffer), which is right on the Adreno. No other framework gets nil here.
+static BOOL nm_v2_photos_grid_converts(const void *returnAddress) {
+    static NMV2ImageText sText;
+    if (!nm_v2_address_in_image_of_class("PXGMetalRenderer", sText, returnAddress)) return NO;
+    static std::atomic<bool> sTold{false};
+    if (!sTold.exchange(true, std::memory_order_relaxed)) nm_v2_kernel_note_refusal("video colours: Photos converts");
+    return YES;
 }
 
 // See NMV2CompositorYCbCr.h: a QuartzCore renderer in an app converts video colours in its shader when it hears NO here.
@@ -40630,6 +40430,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+#if !TARGET_OS_OSX
+    if (bindBiPlanarYCbCr && nm_v2_photos_grid_converts(__builtin_extract_return_addr(__builtin_return_address(0)))) return nil;
+#endif
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
@@ -41253,7 +41056,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-            if (bindBiPlanarYCbCr) return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
             return tex;
         }
     }
@@ -41443,13 +41245,17 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_iosurface = iosurface;
     tex->_iosurfacePlane = plane;
     tex->_bytesPerRow = activeGpuBpr;
+    if (bindBiPlanarYCbCr) {
+        // Sampled as raw Cr/Y/Cb: a client that expects Apple's converted RGB draws green (NMV2CompositorYCbCr.h). Say which one asks.
+        nm_v2_kernel_note_refusal(ycbcrFmt == NM_FMT_YCBCR_P010 ? "10-bit video texture without colour conversion"
+                                                                : "8-bit video texture without colour conversion");
+    }
     tex->_plane1BytesPerRow = activePlane1GpuBpr;
     tex->_bytesPerImage = activeViewBytes;
     tex->_bufferOffset = activeBufOffset;
     tex->_nmPixelFormat = fmt;
     tex->_gpuReadOnly = activeGpuRo;
     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-    if (bindBiPlanarYCbCr) return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
     return tex;
 }
 
