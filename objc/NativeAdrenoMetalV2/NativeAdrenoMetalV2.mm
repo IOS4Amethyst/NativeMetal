@@ -38352,9 +38352,40 @@ static BOOL nm_v2_address_in_renderbox(const void *returnAddress) {
 // Tungsten draws the Photos grid. It first asks for a 420 picture as one texture of format 500 or 505 and expects RGB from it. When
 // that texture is nil it takes the planes as R8 and RG8 (R16/RG16) and converts in its own shader (24A446:
 // PXGCreateMetalTexturesFromIOSurface and ...FromPixelBuffer), which is right on the Adreno. No other framework gets nil here.
-static BOOL nm_v2_photos_grid_converts(const void *returnAddress) {
+//
+// Its shader only converts when the renderer has the matrix buffer, and nothing in 24A446 calls -_setupYCbCrMatrices, which makes
+// it (Apple's GPUs convert in the texture unit). The rest still works: -_createPipelineState... looks at the buffer and
+// -_renderToCommandBuffer... binds it at index 3. Without it the Y plane is drawn as it is: red pictures. So the setup is called
+// after -_setupSquareGeometryBuffer, its neighbour in -_setupMetalIfNeeded, and that comes after the renderer's newCommandQueue.
+static std::atomic<bool> gNmPhotosMatrices{false};
+static BOOL nm_v2_address_in_tungsten(const void *returnAddress) {
     static NMV2ImageText sText;
-    if (!nm_v2_address_in_image_of_class("PXGMetalRenderer", sText, returnAddress)) return NO;
+    return nm_v2_address_in_image_of_class("PXGMetalRenderer", sText, returnAddress);
+}
+static void nm_v2_photos_make_matrices(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class renderer = objc_getClass("PXGMetalRenderer");
+        static SEL squareSel = sel_registerName("_setupSquareGeometryBuffer");
+        static SEL matrixSel = sel_registerName("_setupYCbCrMatrices");
+        Method square = renderer ? class_getInstanceMethod(renderer, squareSel) : nullptr;
+        Method matrix = renderer ? class_getInstanceMethod(renderer, matrixSel) : nullptr;
+        if (!square || !matrix || method_getNumberOfArguments(square) != 2 || method_getNumberOfArguments(matrix) != 2) {
+            nm_v2_kernel_note_refusal("video colours: Photos has no matrices");
+            return;
+        }
+        static auto squareOriginal = reinterpret_cast<void (*)(id, SEL)>(method_getImplementation(square));
+        static auto makeMatrices = reinterpret_cast<void (*)(id, SEL)>(method_getImplementation(matrix));
+        method_setImplementation(square, imp_implementationWithBlock(^(id selfObj) {
+            squareOriginal(selfObj, squareSel);
+            makeMatrices(selfObj, matrixSel);
+            gNmPhotosMatrices.store(true, std::memory_order_release);
+            nm_v2_kernel_note_refusal("video colours: Photos matrices made");
+        }));
+    });
+}
+static BOOL nm_v2_photos_grid_converts(const void *returnAddress) {
+    if (!gNmPhotosMatrices.load(std::memory_order_acquire) || !nm_v2_address_in_tungsten(returnAddress)) return NO;
     static std::atomic<bool> sTold{false};
     if (!sTold.exchange(true, std::memory_order_relaxed)) nm_v2_kernel_note_refusal("video colours: Photos converts");
     return YES;
@@ -41755,6 +41786,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 }
 
 - (id<MTLCommandQueue>)newCommandQueue {
+#if !TARGET_OS_OSX
+    if (nm_v2_address_in_tungsten(__builtin_extract_return_addr(__builtin_return_address(0)))) nm_v2_photos_make_matrices();
+#endif
     NMV2DeviceState *st = nm_v2_state(self);
     NMV2CommandQueue *q = [[NMV2CommandQueue alloc] init];
     if (!q) return nil;
