@@ -5757,6 +5757,15 @@ pub extern "C" fn nm_v2_batch_set_pass_direct(batch: *mut NmV2CommandBatch) -> u
     unsafe { &*batch }.plan.lock().map_or(0, |mut p| u32::from(p.set_pass_direct()))
 }
 
+/// What the draws of the open render pass can touch and a part that is surely filled (`CommandPlan::set_pass_areas`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_pass_areas(batch: *mut NmV2CommandBatch, touched: u64, filled: u64) -> u32 {
+    if batch.is_null() {
+        return 0;
+    }
+    unsafe { &*batch }.plan.lock().map_or(0, |mut p| u32::from(p.set_pass_areas(touched, filled)))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_end_render_pass(batch: *mut NmV2CommandBatch) -> i32 {
     guard_ffi(|| {

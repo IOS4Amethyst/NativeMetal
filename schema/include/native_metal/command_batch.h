@@ -76,6 +76,9 @@ enum NmVisibilityResultType {
 #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
 #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
 #define NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES        (UINT64_C(1) << 2)
+/* inline_args[3] and [4] are rectangles instead of the visibility buffer, each x0 | y0 << 16 | x1 << 32 | y1 << 48 (the end is
+ * outside): what the draws of the pass can touch, and a part that an opaque draw surely fills (0: none). */
+#define NM_BEGIN_PASS_FLAG_AREAS                 (UINT64_C(1) << 3)
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
 enum NmLoadAction {

@@ -129,7 +129,18 @@ fn main() {
         ps_sysval_regs: 0,
     };
 
-    for (load, draws) in [(LoadAction::Load, 5), (LoadAction::Clear, 5), (LoadAction::Load, 1), (LoadAction::Load, 2)] {
+    // The last three say what their draws touch and surely fill: part of the screen, all but the first tile, everything. Their
+    // heights differ, so that they are not joined.
+    let area = |x0: u64, y0: u64, x1: u64, y1: u64| x0 | y0 << 16 | x1 << 32 | y1 << 48;
+    for (load, draws, height, areas) in [
+        (LoadAction::Load, 5, 2712u32, None),
+        (LoadAction::Clear, 5, 2712, None),
+        (LoadAction::Load, 1, 2712, None),
+        (LoadAction::Load, 2, 2712, None),
+        (LoadAction::Load, 5, 2700, Some((area(0, 0, 1220, 500), 0))),
+        (LoadAction::Load, 5, 2712, Some((area(0, 0, 1220, 2712), area(1, 0, 1220, 2712)))),
+        (LoadAction::Load, 5, 2700, Some((area(0, 0, 1220, 2700), area(0, 0, 1220, 2700)))),
+    ] {
         plan.begin_render_pass_with_desc(
             RenderPassDescriptor {
                 color_attachments: vec![RenderPassAttachment {
@@ -141,7 +152,7 @@ fn main() {
                 }],
                 depth_stencil_attachment: None,
                 render_width: 1220,
-                render_height: 2712,
+                render_height: height,
                 sample_count: 1,
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
@@ -150,10 +161,13 @@ fn main() {
             true,
         )
         .unwrap();
+        if let Some((touched, filled)) = areas {
+            plan.set_pass_areas(touched, filled);
+        }
         plan.bind_render_pipeline(pso.clone()).unwrap();
         plan.set_viewport_and_scissor(
-            ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 1220.0, height: 2712.0, znear: 0.0, zfar: 1.0 },
-            ScissorRect { x: 0, y: 0, width: 1220, height: 2712 },
+            ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 1220.0, height: height as f32, znear: 0.0, zfar: 1.0 },
+            ScissorRect { x: 0, y: 0, width: 1220, height },
             0,
         )
         .unwrap();

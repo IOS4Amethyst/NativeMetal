@@ -600,6 +600,8 @@ pub struct CommandPlan {
     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+    /// Touched and surely filled rectangles of a pass (`set_pass_areas`): `(pass_id, touched, filled)`.
+    pass_areas: Vec<(u32, u64, u64)>,
     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
@@ -699,6 +701,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            pass_areas: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             max_ib_dwords: 16384,
@@ -731,6 +734,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            pass_areas: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             max_ib_dwords: 16384,
@@ -785,6 +789,7 @@ impl CommandPlan {
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
         self.pass_separate_stencil.clear();
+        self.pass_areas.clear();
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
         self.committed = false;
@@ -927,6 +932,7 @@ impl CommandPlan {
             && self.pass_use_resources.is_empty()
             && self.pass_visibility.is_empty()
             && self.pass_separate_stencil.is_empty()
+            && self.pass_areas.is_empty()
             && self.ubo_patch_entries.is_empty()
             && self.arenas.pass_descs.is_empty()
         {
@@ -1179,6 +1185,9 @@ impl CommandPlan {
             for (pid, tok, ty) in other.pass_visibility.drain(..) {
                 self.pass_visibility.push((pid + pass_bias, tok, ty));
             }
+        }
+        for (pid, touched, filled) in other.pass_areas.drain(..) {
+            self.pass_areas.push((pid + pass_bias, touched, filled));
         }
         if !other.pass_separate_stencil.is_empty() {
             self.pass_separate_stencil.reserve(other.pass_separate_stencil.len());
@@ -2740,6 +2749,18 @@ impl CommandPlan {
             return false;
         }
         desc.render_mode = RenderMode::Sysmem;
+        true
+    }
+
+    /// What the draws of the open render pass can touch, and a part that an opaque draw surely fills (both x0 | y0 << 16 |
+    /// x1 << 32 | y1 << 48): tiles outside the first are left out, tiles inside the second are not loaded.
+    pub fn set_pass_areas(&mut self, touched: u64, filled: u64) -> bool {
+        let pid = self.active_pass_id;
+        if pid == 0 {
+            return false;
+        }
+        self.pass_areas.retain(|a| a.0 != pid);
+        self.pass_areas.push((pid, touched, filled));
         true
     }
 
@@ -4400,6 +4421,7 @@ impl CommandPlan {
                 pass_draw_counts,
                 &self.pass_visibility,
                 &self.pass_separate_stencil,
+                &mut self.pass_areas,
                 self.max_ib_dwords,
                 self.max_ib_bo_refs,
                 self.max_ib_relocs,
@@ -4459,6 +4481,7 @@ impl CommandPlan {
         let arenas = &self.arenas;
         let pass_visibility = &self.pass_visibility;
         let pass_separate_stencil = &self.pass_separate_stencil;
+        let pass_areas = &self.pass_areas;
         let mut cur_pass_vis_buf_size: u64 = 0;
         // Per-op & per-pass scratch borrowed from `PrepareScratch` (zero per-batch Vec allocs).
         let ext2_relocs = &mut scratch.ext2_relocs;
@@ -6285,6 +6308,7 @@ impl CommandPlan {
                     } else {
                         0
                     } | vis_flag_bit | uav_flag_bit;
+                    let areas = pass_areas.iter().find(|a| a.0 == pass_id && vis_buf_va == 0 && vis_buf_size == 0);
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BeginPass as u16,
                         flags: if unsplittable {
@@ -6302,9 +6326,9 @@ impl CommandPlan {
                         inline_args: [
                             u64::from(pass_id),
                             u64::from(unsplittable),
-                            begin_pass_flag_bits,
-                            vis_buf_va,
-                            vis_buf_size,
+                            begin_pass_flag_bits | areas.map_or(0, |_| begin_pass_flags::AREAS),
+                            areas.map_or(vis_buf_va, |a| a.1),
+                            areas.map_or(vis_buf_size, |a| a.2),
                         ],
                     });
                     for &(ridx, va) in att_relocs.iter() {
@@ -10725,6 +10749,29 @@ fn pass_separate_stencil_for(
         .map(|&(_, att)| att)
 }
 
+/// `next` is joined to `first`: together they touch both areas (nothing is known when one is missing), and what `first` fills stays
+/// filled. With different targets nothing is kept.
+fn join_pass_areas(areas: &mut Vec<(u32, u64, u64)>, first: u32, next: u32, other_targets: bool) {
+    let Some(at) = areas.iter().position(|a| a.0 == first) else {
+        return;
+    };
+    let second = areas.iter().find(|a| a.0 == next).map(|a| a.1);
+    let part = |v: u64, i: u32| v >> (16 * i) & 0xffff;
+    match second {
+        Some(b) if !other_targets => {
+            let a = areas[at].1;
+            areas[at].1 = part(a, 0).min(part(b, 0))
+                | part(a, 1).min(part(b, 1)) << 16
+                | part(a, 2).max(part(b, 2)) << 32
+                | part(a, 3).max(part(b, 3)) << 48;
+        }
+        None if !other_targets => areas[at].1 = 0xffff_ffff_0000_0000,
+        _ => {
+            areas.swap_remove(at);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
@@ -10739,6 +10786,7 @@ fn fuse_legal_intra_cb_gmem_passes(
     pass_draw_counts: &mut Vec<u32>,
     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
     pass_separate_stencil: &[(u32, RenderPassAttachment)],
+    pass_areas: &mut Vec<(u32, u64, u64)>,
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
@@ -11157,6 +11205,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                     }
                 }
             }
+            join_pass_areas(pass_areas, pid1, pid2, used_subset_mrt);
             merged_desc = Some(next_merged);
             merged_unspl = merged_unspl || unspl2;
             merged_draws += p2_draws;
@@ -12231,6 +12280,42 @@ mod plan_arena_tests {
         assert!(!plan.set_pass_direct(), "no pass is open");
         let modes: Vec<_> = plan.arenas.pass_descs.iter().map(|d| d.render_mode == RenderMode::Sysmem).collect();
         assert_eq!(modes, [true, false, false]);
+    }
+
+    #[test]
+    fn pass_areas_are_written_with_their_pass() {
+        let (reg, t) = setup();
+        let mut plan = new_plan();
+        let color = [RenderPassAttachment {
+            texture: t.rt,
+            resolve_texture: None,
+            load_action: LoadAction::Load,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        assert!(!plan.set_pass_areas(1, 2));
+        // Passes of one size are joined: the third says nothing about its draws, the sixth does.
+        let a = 0x0040_0030_0020_0010u64;
+        for (size, areas) in [(256, None), (240, Some((a, 7u64))), (240, None), (256, None), (240, Some((a, 7))), (240, Some((0x0030_0050_0021_0008, 9)))] {
+            plan.begin_render_pass_from_parts(&color, None, size, size, 1, RenderMode::Gmem, 0, 0, false, 0).unwrap();
+            if let Some((touched, filled)) = areas {
+                assert!(plan.set_pass_areas(1, 1) && plan.set_pass_areas(touched, filled));
+            }
+            plan.end_render_pass().unwrap();
+        }
+        let mut cache = CacheOwnershipTracker::default();
+        let got = plan.freeze_to_batch_inprocess_in_place(&reg, &mut cache, 1).unwrap();
+        let size = core::mem::size_of::<NmCommandRecord>();
+        let hdr = unsafe { core::ptr::read_unaligned(got.batch_bytes.as_ptr().cast::<native_metal_schema::NmCommandBatchHeader>()) };
+        let begins: Vec<_> = (0..hdr.command_count as usize)
+            .map(|i| unsafe {
+                core::ptr::read_unaligned(got.batch_bytes[hdr.commands_offset as usize + i * size..].as_ptr().cast::<NmCommandRecord>())
+            })
+            .filter(|c| c.opcode == CommandOpcode::BeginPass as u16)
+            .map(|c| [c.inline_args[2] & begin_pass_flags::AREAS, c.inline_args[3], c.inline_args[4]])
+            .collect();
+        let on = begin_pass_flags::AREAS;
+        assert_eq!(begins, [[0, 0, 0], [on, 0xffff_ffff_0000_0000, 7], [0, 0, 0], [on, 0x0040_0050_0020_0008, 7]]);
     }
 
     #[test]

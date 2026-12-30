@@ -216,11 +216,59 @@ static inline Painted paintedPixels(const Draw *draws, uint32_t n, const uint32_
     return sum;
 }
 
+// What the draws other than `hidden` can touch, and the largest upright rectangle that one opaque draw surely fills. False when a draw
+// cannot be read: then nothing is known.
+struct Areas { Rect touched, filled; };
+static inline bool areas(const Draw *draws, uint32_t n, const uint32_t *hidden, uint32_t hiddenCount, Areas *out) {
+    Rect all = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN}, best = {0, 0, 0, 0};
+    for (uint32_t at = 0; at < n; ++at) {
+        const Draw &d = draws[at];
+        bool gone = false;
+        for (uint32_t k = 0; k < hiddenCount && !gone; ++k) gone = hidden[k] == d.ordinal;
+        if (gone) continue;
+        if (d.stride < 16 || d.count > kMaxVertices * 4) return false;
+        const uint32_t count = triangles(d);
+        Triangle t, before = {};
+        int missingBefore = -1;
+        for (uint32_t k = 0; k < count; ++k) {
+            if (!triangle(d, k, &t)) return false;
+            const Rect r = intersect(outer(t), d.clip);
+            if (!r.empty()) {
+                all = {r.x0 < all.x0 ? r.x0 : all.x0, r.y0 < all.y0 ? r.y0 : all.y0, r.x1 > all.x1 ? r.x1 : all.x1, r.y1 > all.y1 ? r.y1 : all.y1};
+            }
+            if (!d.opaque) continue;
+            const int missing = missingCorner(t);
+            if (missing >= 0 && missingBefore == 3 - missing && t.x0 == before.x0 && t.y0 == before.y0 && t.x1 == before.x1 &&
+                t.y1 == before.y1) {
+                const Rect port = {(int32_t)ceilf(d.viewport[0]), (int32_t)ceilf(d.viewport[1]),
+                                   (int32_t)floorf(d.viewport[0] + d.viewport[2]), (int32_t)floorf(d.viewport[1] + d.viewport[3])};
+                const Rect c = intersect(intersect(inner(t), d.clip), port);
+                if (c.area() > best.area()) best = c;
+            }
+            missingBefore = missing;
+            before = t;
+        }
+    }
+    out->touched = all.empty() ? Rect{0, 0, 0, 0} : all;
+    out->filled = best;
+    return true;
+}
+static inline uint64_t packed(const Rect &r) {
+    if (r.empty() || r.x0 < 0 || r.y0 < 0 || r.x1 > 0xffff || r.y1 > 0xffff) return 0;
+    return (uint64_t)(uint32_t)r.x0 | (uint64_t)(uint32_t)r.y0 << 16 | (uint64_t)(uint32_t)r.x1 << 32 | (uint64_t)(uint32_t)r.y1 << 48;
+}
+
 // Whether tiles are the cheaper way on the Adreno 810. From kaud107 to kaud118, 1220x2712 BGRA8 at about 960 MHz, in ns per pixel:
 // directly 0.75 opaque and 1.25 blended; with tiles 0.35 for either, and 0.9 for loading and storing the picture (a tiled pass never
 // took less than 2.9 ms, so light passes became slower with tiles).
 static inline bool tilesPay(const Painted &p, uint32_t width, uint32_t height) {
     return p.opaque * 4 + p.blended * 9 >= (uint64_t)width * height * 10;
+}
+// The same when the areas are known: only touched tiles are stored and only those not filled are loaded (taken as equally dear; a fifth
+// more for the tiles' edges, and the pixels of two tiles for starting them, so that small pictures stay direct).
+static inline bool tilesPay(const Painted &p, const Areas &a) {
+    const uint64_t stored = (uint64_t)a.touched.area(), kept = (uint64_t)intersect(a.touched, a.filled).area();
+    return p.opaque * 4 + p.blended * 9 >= (stored * 2 - kept + 100000) * 6;
 }
 
 }  // namespace nm_v2_cover

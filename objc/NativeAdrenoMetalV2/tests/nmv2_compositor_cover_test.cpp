@@ -121,7 +121,7 @@ int main() {
     }
     std::mt19937 rng(20261228);
     auto up = [&](int n) { return (int)(rng() % (unsigned)n); };
-    uint64_t dropped = 0, total = 0;
+    uint64_t dropped = 0, total = 0, known = 0, filled = 0;
     for (int round = 0; round < 1200; ++round) {
         const uint32_t n = 2 + up(9);
         std::vector<Mesh> m(n);
@@ -143,11 +143,27 @@ int main() {
         std::vector<bool> gone(n);
         for (uint32_t k = 0; k < found; ++k) { CHECK(!gone[out[k]]); gone[out[k]] = true; }
         dropped += found; total += n;
+        // Nothing is painted outside `touched`; inside `filled` nothing is left of what was there before.
+        Areas a;
+        if (areas(d.data(), n, out, found, &a)) {
+            ++known;
+            std::vector<uint32_t> one(W * H, 5), two(W * H, 1000);
+            for (uint32_t i = 0; i < n; ++i) if (!gone[i]) { paint(one, d[i]); paint(two, d[i]); }
+            for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+                const int at = y * W + x;
+                const auto in = [&](const Rect &r) { return x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1; };
+                CHECK(in(a.touched) || one[at] == 5);
+                CHECK(!in(a.filled) || one[at] == two[at]);
+            }
+            filled += a.filled.area() > 0;
+        }
         if (!found) continue;
         std::vector<uint32_t> all(W * H, 5), some(W * H, 5);
         for (uint32_t i = 0; i < n; ++i) { paint(all, d[i]); if (!gone[i]) paint(some, d[i]); }
         CHECK(all == some);
     }
     CHECK(dropped > total / 20);
+    CHECK(known > 400 && filled > 200);
+    CHECK(packed({1, 2, 3, 4}) == 0x0004000300020001ull && packed({0, 0, 0, 5}) == 0 && packed({-1, 0, 5, 5}) == 0);
     printf("PASS: nmv2_compositor_cover_test (%llu of %llu random draws left out)\n", (unsigned long long)dropped, (unsigned long long)total);
 }

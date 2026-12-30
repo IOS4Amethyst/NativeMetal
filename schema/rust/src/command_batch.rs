@@ -278,6 +278,8 @@ pub mod begin_pass_flags {
     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
     pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
     pub const HAS_UAV_WRITES: u64 = 1 << 2;
+    /// `inline_args[3..4]` are the pass's touched and surely filled rectangles (`NM_BEGIN_PASS_FLAG_AREAS`).
+    pub const AREAS: u64 = 1 << 3;
 }
 
 /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).

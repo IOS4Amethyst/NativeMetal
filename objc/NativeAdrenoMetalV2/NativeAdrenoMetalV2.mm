@@ -36778,13 +36778,21 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
     const uint32_t recorded = nm_v2_batch_pass_draw_count(_cmdBuf->_batch);
     const uint32_t found = nm_v2_cover::hiddenDraws(_coverDraws.data(), (uint32_t)_coverDraws.size(), places, &pixels);
     const uint32_t dropped = found ? nm_v2_batch_drop_pass_draws(_cmdBuf->_batch, places, found) : 0u;
+    nm_v2_cover::Areas areas = {};
+    bool areasKnown = false, tiles = false;
     if (nm_v2_tiles_by_area()) {
         // Every draw has to be known, or the number of draws decides.
-        bool tiles = recorded - dropped >= 4u;
+        tiles = recorded - dropped >= 4u;
         if (_coverUnread == 0u && _coverDraws.size() == recorded) {
             const nm_v2_cover::Painted painted =
                 nm_v2_cover::paintedPixels(_coverDraws.data(), (uint32_t)_coverDraws.size(), places, dropped == found ? found : 0u);
-            tiles = nm_v2_cover::tilesPay(painted, _renderWidth, _renderHeight);
+            areasKnown = (dropped == found || found == 0u) &&
+                nm_v2_cover::areas(_coverDraws.data(), (uint32_t)_coverDraws.size(), places, found, &areas) &&
+                nm_v2_cover::packed(areas.touched) != 0u;
+            tiles = areasKnown ? nm_v2_cover::tilesPay(painted, areas) : nm_v2_cover::tilesPay(painted, _renderWidth, _renderHeight);
+            if (areasKnown && tiles) {
+                (void)nm_v2_batch_set_pass_areas(_cmdBuf->_batch, nm_v2_cover::packed(areas.touched), nm_v2_cover::packed(areas.filled));
+            }
         }
         if (!tiles) (void)nm_v2_batch_set_pass_direct(_cmdBuf->_batch);
         (tiles ? sTiles : sDirect).fetch_add(1u, std::memory_order_relaxed);
@@ -36800,13 +36808,26 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         uint64_t next = sNext.load(std::memory_order_relaxed);
         const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
-        if (service != MACH_PORT_NULL && now >= next &&
-            sNext.compare_exchange_strong(next, now + 8000000000ull, std::memory_order_relaxed)) {
+        // Three of four times one large pass: way, size, draws, target, what is touched and what is filled.
+        static std::atomic<uint32_t> sTurn{0};
+        const bool one = (sTurn.load(std::memory_order_relaxed) & 3u) != 0u;
+        if (service != MACH_PORT_NULL && now >= next && (!one || (uint64_t)_renderWidth * _renderHeight >= 1000000ull) &&
+            sNext.compare_exchange_strong(next, now + 3000000000ull, std::memory_order_relaxed)) {
             char line[96];
-            snprintf(line, sizeof(line), "cover %llu: %llu/%llu left out, %llu Mpx, %llu unread; tiles %llu direct %llu", (unsigned long long)passes,
-                     (unsigned long long)gone, (unsigned long long)draws, (unsigned long long)mega, (unsigned long long)unread,
-                     (unsigned long long)sTiles.load(std::memory_order_relaxed), (unsigned long long)sDirect.load(std::memory_order_relaxed));
-            nm_v2_send_row(service, 43u, line, false);
+            sTurn.fetch_add(1u, std::memory_order_relaxed);
+            if (one) {
+                const auto &t = areas.touched, &f = areas.filled;
+                snprintf(line, sizeof(line), "area %s %ux%u n%u at%llx %d,%d+%dx%d full %d,%d+%dx%d", !areasKnown ? "?" : tiles ? "T" : "D",
+                         (unsigned)_renderWidth, (unsigned)_renderHeight, recorded - dropped,
+                         _colorAttachments[0] ? (unsigned long long)(_colorAttachments[0]->_res.gpu_va >> 12) & 0xfffffull : 0ull,
+                         t.x0, t.y0, t.x1 - t.x0, t.y1 - t.y0, f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0);
+                nm_v2_send_row(service, 43u, line, false);
+            } else {
+                snprintf(line, sizeof(line), "cover %llu: %llu/%llu left out, %llu Mpx, %llu unread; tiles %llu direct %llu", (unsigned long long)passes,
+                         (unsigned long long)gone, (unsigned long long)draws, (unsigned long long)mega, (unsigned long long)unread,
+                         (unsigned long long)sTiles.load(std::memory_order_relaxed), (unsigned long long)sDirect.load(std::memory_order_relaxed));
+                nm_v2_send_row(service, 43u, line, false);
+            }
         }
     }
 #endif

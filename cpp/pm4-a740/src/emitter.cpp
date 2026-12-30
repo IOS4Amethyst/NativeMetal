@@ -73,6 +73,23 @@ bool gmem_tile_hits_clip(const NmA740GmemTilePlan &plan, const NmA740GmemClipRec
            tile_y0 < clip.y1 && tile_y0 + plan.bin_h > clip.y0;
 }
 
+// A rectangle of NM_BEGIN_PASS_FLAG_AREAS.
+NmA740GmemClipRect unpack_area(uint64_t v) {
+    NmA740GmemClipRect r{};
+    r.x0 = static_cast<uint32_t>(v & 0xffffu);
+    r.y0 = static_cast<uint32_t>((v >> 16) & 0xffffu);
+    r.x1 = static_cast<uint32_t>((v >> 32) & 0xffffu);
+    r.y1 = static_cast<uint32_t>(v >> 48);
+    return r;
+}
+// Whether the part of a tile inside the render area is inside `filled`: its old contents need not be loaded.
+bool gmem_tile_is_filled(const NmA740GmemTilePlan &plan, const NmRenderPassBeginPayload &rp, const NmA740GmemClipRect &filled,
+                         uint32_t tx, uint32_t ty) {
+    const uint64_t x0 = static_cast<uint64_t>(tx) * plan.bin_w, y0 = static_cast<uint64_t>(ty) * plan.bin_h;
+    const uint64_t x1 = std::min<uint64_t>(x0 + plan.bin_w, rp.render_width), y1 = std::min<uint64_t>(y0 + plan.bin_h, rp.render_height);
+    return x0 < x1 && y0 < y1 && filled.x0 <= x0 && filled.y0 <= y0 && filled.x1 >= x1 && filled.y1 >= y1;
+}
+
 std::atomic<uint64_t> g_fb_guard_gmem_kept{0};
 std::atomic<uint64_t> g_fb_guard_sysmem_demoted{0};
 std::atomic<uint64_t> g_fb_guard_max_tiles{0};
@@ -3754,8 +3771,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const bool raster_order_feedback = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK) != 0ULL;
                 const bool oq_vis_accum = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE) != 0ULL;
                 const bool pass_has_uav_writes = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES) != 0ULL;
-                const uint64_t oq_vis_va = cmd.inline_args[3];
-                const uint64_t oq_vis_bytes = cmd.inline_args[4];
+                const bool pass_has_areas = (cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_AREAS) != 0ULL;
+                const uint64_t oq_vis_va = pass_has_areas ? 0ULL : cmd.inline_args[3];
+                const uint64_t oq_vis_bytes = pass_has_areas ? 0ULL : cmd.inline_args[4];
                 cur_pass_oq = PassOqState{};
                 cur_pass_state = PassInnerState{};
                 active_sysmem_resolve_mask = 0u;
@@ -4992,7 +5010,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 ? (limits.max_dwords_per_ib - preamble_guard_dw)
                                 : 0u;
                         auto pass_body_has_sync_or_uav_write = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
-                            if (commands[b_ci].inline_args[3] != 0ULL) {
+                            if (commands[b_ci].inline_args[3] != 0ULL &&
+                                (commands[b_ci].inline_args[2] & NM_BEGIN_PASS_FLAG_AREAS) == 0ULL) {
                                 return true;
                             }
                             for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
@@ -5285,7 +5304,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const uint32_t next_ci = cur_end_ci + 1u;
                                     const auto &next_cmd = commands[next_ci];
                                     if (next_cmd.payload_bytes < sizeof(NmRenderPassBeginPayload) ||
-                                        next_cmd.inline_args[3] != 0ULL) {
+                                        (next_cmd.inline_args[3] != 0ULL &&
+                                         (next_cmd.inline_args[2] & NM_BEGIN_PASS_FLAG_AREAS) == 0ULL)) {
                                         break;
                                     }
                                     const uint32_t next_pid = static_cast<uint32_t>(next_cmd.inline_args[0]);
@@ -5565,10 +5585,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             uint32_t ux0 = rp.render_width, uy0 = rp.render_height, ux1 = 0u, uy1 = 0u;
                             uint32_t draws = 0u;
+                            // The caller's rectangle holds for this pass alone, not for one joined to it.
+                            const bool touched_known = pass_has_areas && fused_spans.size() == 1u;
                             for (const auto &sp : fused_spans) {
                                 if (pass_body_unsafe_for_multitile_gmem(sp.first, sp.second)) return out;
-                                bool sc_valid = false;
-                                uint32_t sx0 = 0u, sy0 = 0u, sx1 = 0u, sy1 = 0u;
+                                bool sc_valid = touched_known;
+                                uint32_t sx0 = 0u, sy0 = 0u, sx1 = rp.render_width, sy1 = rp.render_height;
                                 for (uint32_t j = sp.first + 1u; j < sp.second; ++j) {
                                     const auto &c = commands[j];
                                     switch (c.opcode) {
@@ -5630,6 +5652,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                             return out;
                                     }
                                 }
+                            }
+                            if (touched_known) {
+                                const auto touched = unpack_area(cmd.inline_args[3]);
+                                ux0 = std::max(ux0, touched.x0);
+                                uy0 = std::max(uy0, touched.y0);
+                                ux1 = std::min(ux1, touched.x1);
+                                uy1 = std::min(uy1, touched.y1);
                             }
                             if (draws == 0u || ux0 >= ux1 || uy0 >= uy1) return out;
                             out.active = true;
@@ -7126,6 +7155,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 (pass_has_any_load || !has_body_fb_loads);
                             bool is_first_tile = true;
                             uint32_t active_tile_idx = 0u;
+                            // One plain colour target that is loaded, and a rectangle an opaque draw fills: the tiles inside it start
+                            // without the old picture. emit_gmem_tile_begin still loads what the store would spill over the render area.
+                            NmRenderPassBeginPayload filled_rp = rp;
+                            const auto filled_area = unpack_area(pass_has_areas ? cmd.inline_args[4] : 0ULL);
+                            const bool can_leave_out_loads =
+                                pass_has_areas && cmd.inline_args[4] != 0ULL && rp.color_count == 1u && !rp.has_depth_stencil &&
+                                rp.sample_count <= 1u && resolve_mask == 0u && rp.reserved <= 1u && gmem_fb_tex_count == 0u &&
+                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD;
+                            if (can_leave_out_loads) filled_rp.colors[0].load_action = NM_LOAD_ACTION_DONT_CARE;
                             const uint32_t prof_mid_tile_idx =
                                 (prof_is_armed() && has_body_fb_loads && gmem_active_tiles >= 16u)
                                     ? (gmem_active_tiles / 2u)
@@ -7202,7 +7240,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         (can_partial_skip_empty_vsc_tiles && !prof_this_tile)
                                             ? &partial_skip_state
                                             : nullptr;
-                                    st = emit_gmem_tile_begin(writer, rp, plan, tx, ty,
+                                    const bool leave_out_load =
+                                        can_leave_out_loads && gmem_tile_is_filled(plan, rp, filled_area, tx, ty);
+                                    st = emit_gmem_tile_begin(writer, leave_out_load ? filled_rp : rp, plan, tx, ty,
                                                               cur_reset_mask,
                                                               fb_desc_word_offset, gmem_fb_tex_count,
                                                               !has_body_fb_loads, tile_clip,
