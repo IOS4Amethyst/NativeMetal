@@ -68,6 +68,9 @@ pub mod params_flags {
     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
+    /// Compressed screen buffers: 0 off, 1 apps, 2 every process (UniXNU's bits; a sandboxed process can read no sysctl for it).
+    pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
+    pub const DPU_UBWC_MODE_MASK: u32 = 3;
 }
 
 pub mod manifest_flags {

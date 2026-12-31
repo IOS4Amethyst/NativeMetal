@@ -921,7 +921,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     handle: 0, bytes: 0, reserved: 0, text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES],
                 };
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
-                if req.bytes != 4 || &req.text[..4] != b"DPUQ" {
+                if req.bytes != 4 || !matches!(&req.text[..4], b"DPUQ" | b"UBW0") {
                     return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
                 }
                 if !self.bos.get(&req.handle).is_some_and(|b| b.imported_ptr.is_some()) {

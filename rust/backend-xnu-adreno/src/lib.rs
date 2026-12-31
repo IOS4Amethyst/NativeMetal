@@ -1019,6 +1019,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(pressure)
     }
 
+    pub fn dpu_ubwc_scanout_mode(&self) -> u32 {
+        (self.params.flags >> params_flags::DPU_UBWC_MODE_SHIFT) & params_flags::DPU_UBWC_MODE_MASK
+    }
+
     pub fn pooled_ib_count(&self) -> usize {
         self.retired_ib_bos.len()
     }
@@ -2303,6 +2307,27 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             Some(comp_tok),
             [pixel_offset, pixel_pitch, flag_pitch, total_bytes],
         )
+    }
+
+    /// Ends a pairing: the display shows the surface itself again (`"UBW0"`, UniXNU's request).
+    pub fn unpair_ubwc_anchor(&mut self, ios_tok: NmResourceToken) -> Result<(), XnuAdrenoError> {
+        let ios_handle = self
+            .bos
+            .get(&ios_tok.id)
+            .filter(|b| b.token == ios_tok && b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"UBW0");
+        let meta_req = NativeAdrenoAbiMetadata {
+            handle: ios_handle,
+            bytes: 4,
+            reserved: 0,
+            text,
+        };
+        self.transport
+            .call_tunnel(method::SET_METADATA, as_bytes(&meta_req), &mut [])
+            .map(|_| ())
     }
 
     /// Identify an IOSurface before a Metal root exists. The display needs
@@ -5301,6 +5326,16 @@ mod tests {
         b.retry_quarantined_raw_bos();
         assert_eq!(b.transport().live_bo_count(), bos);
         assert_eq!(b.free_iova_bytes(), free);
+    }
+
+    #[test]
+    fn dpu_ubwc_mode_comes_from_the_kernel_reply() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        assert_eq!(b.dpu_ubwc_scanout_mode(), 0);
+        b.params.flags |= 2 << params_flags::DPU_UBWC_MODE_SHIFT;
+        assert_eq!(b.dpu_ubwc_scanout_mode(), 2);
+        // Only an imported surface can be unpaired.
+        assert!(b.unpair_ubwc_anchor(NmResourceToken { id: 77, generation: 1, kind: 0, flags: 0 }).is_err());
     }
 
     #[test]

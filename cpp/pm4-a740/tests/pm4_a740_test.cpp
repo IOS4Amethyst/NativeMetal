@@ -19046,6 +19046,43 @@ int main(int argc, char **argv) {
         assert((static_cast<uint64_t>(lo3) | (static_cast<uint64_t>(hi3) << 32u)) == exp3.value);
         std::printf("PASS: NM-1 A740 FLUSH_PER_OVERLAP + NM-2 null texture descriptor + NM-3 SP_GFX_BINDLESS_BASE segment-split restore\n");
     }
+    // A turned copy: 64x32 drawn sideways ends as 32x64 on the surface, turned by the 2D engine.
+    for (uint32_t rot = 0u; rot < 4u; ++rot) {
+        const uint64_t as_gen = 177ULL;
+        const bool swap = (rot & 1u) != 0u;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, 0x00000001A2000000ULL, 65536, as_gen, NM_FMT_BGRA8_UNORM, 64, 32, 256, NM_LAYOUT_LINEAR),
+            make_res(2, NM_RES_TEXTURE_2D, 0x00000001A2200000ULL, 65536, as_gen, NM_FMT_BGRA8_UNORM, swap ? 32 : 64, swap ? 64 : 32,
+                     swap ? 128 : 256, NM_LAYOUT_LINEAR),
+        };
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | (rot << NM_CMD_FLAG_BLIT_ROTATE_SHIFT);
+        c.resource_start = 0u;
+        c.resource_count = 2u;
+        c.inline_args[0] = ress[0].gpu_addr.va;
+        c.inline_args[1] = ress[1].gpu_addr.va;
+        c.inline_args[2] = 64ULL | (32ULL << 32);
+        c.inline_args[3] = 256ULL | (static_cast<uint64_t>(swap ? 128u : 256u) << 32);
+        c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) | (static_cast<uint64_t>(NM_FMT_BGRA8_UNORM) << 16);
+        auto b = build_batch(as_gen, {c}, ress, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, nullptr, &res) == NM_EMIT_OK);
+        const uint32_t reg_br = GRAS_A2D_DEST_BR(A7XX, .x = 0, .y = 0).reg;
+        const uint32_t want = static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = swap ? 31u : 63u, .y = swap ? 63u : 31u).value);
+        bool saw_rot = false, saw_br = false;
+        for (const auto &[reg, val] : extract_reg_writes(res.words, res.word_count)) {
+            if (reg == REG_A6XX_RB_A2D_BLT_CNTL) {
+                assert((val & A6XX_RB_A2D_BLT_CNTL_ROTATE__MASK) >> A6XX_RB_A2D_BLT_CNTL_ROTATE__SHIFT == rot);
+                saw_rot = true;
+            } else if (reg == reg_br) {
+                assert(val == want);
+                saw_br = true;
+            }
+        }
+        assert(saw_rot && saw_br);
+        nm_pm4_a740_result_free(&res);
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

@@ -4037,6 +4037,46 @@ pub extern "C" fn nm_v2_link_scanout_address(
     })
 }
 
+/// Compressed screen buffers (kernel query bits 10..11): 0 off, 1 apps, 2 every process.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_dpu_ubwc_scanout_mode(dev: *mut NmV2Device) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return 0;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return 0;
+        };
+        g.backend.dpu_ubwc_scanout_mode() as i32
+    })
+}
+
+/// Undoes `nm_v2_resource_pair_ubwc_companion`: the display shows the surface itself again.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_unpair_ubwc_anchor(
+    dev: *mut NmV2Device,
+    ios_id: u64,
+    ios_gen: u32,
+    ios_kind: u16,
+    ios_flags: u16,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || ios_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let ios_tok = g.root_bo_token(token_from_raw(ios_id, ios_gen, ios_kind, ios_flags));
+        match g.backend.unpair_ubwc_anchor(ios_tok) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
 /// v348: Pair an imported swapchain IOSurface BO (`ios_*`) with a WC UBWC 4.0 companion BO
 /// (`comp_*`) so SM8650 DPU scans out the companion UBWC 4.0 buffer directly.
 #[unsafe(no_mangle)]
@@ -4864,6 +4904,40 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture(
             token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
             width,
             height,
+        );
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_blit_copy_texture_rotated(
+    batch: *mut NmV2CommandBatch,
+    src_id: u64,
+    src_gen: u32,
+    src_kind: u16,
+    src_flags: u16,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    width: u32,
+    height: u32,
+    rot_mode: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || src_id == 0 || dst_id == 0 || rot_mode > 3 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.blit_copy_texture_rotated(
+            token_from_raw(src_id, src_gen, src_kind, src_flags),
+            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
+            width,
+            height,
+            rot_mode as u8,
         );
         NM_V2_OK
     })

@@ -496,6 +496,7 @@ enum PlannedOp {
         dst: NmResourceToken,
         width: u32,
         height: u32,
+        rot_mode: u8,
     },
     BlitCopyBufferToTexture {
         src_buf: NmResourceToken,
@@ -3118,6 +3119,18 @@ impl CommandPlan {
         width: u32,
         height: u32,
     ) {
+        self.blit_copy_texture_rotated(src, dst, width, height, 0);
+    }
+
+    /// `width` x `height` is the source's; `rot_mode` 1, 2, 3 turns it by 90, 180, 270 degrees.
+    pub fn blit_copy_texture_rotated(
+        &mut self,
+        src: NmResourceToken,
+        dst: NmResourceToken,
+        width: u32,
+        height: u32,
+        rot_mode: u8,
+    ) {
         self.explicit_leases.add(src, ACCESS_READ);
         self.explicit_leases.add(dst, ACCESS_WRITE);
         self.ops.push(PlannedOp::BlitCopyTexture {
@@ -3125,6 +3138,7 @@ impl CommandPlan {
             dst,
             width,
             height,
+            rot_mode: rot_mode & 3,
         });
     }
 
@@ -8083,6 +8097,7 @@ impl CommandPlan {
                     dst,
                     width,
                     height,
+                    rot_mode,
                 } => {
                     let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
@@ -8187,7 +8202,9 @@ impl CommandPlan {
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BlitCopyTexture as u16,
-                        flags: base_flags,
+                        flags: base_flags
+                            | (u16::from(rot_mode & 3)
+                                << native_metal_schema::command_flags::BLIT_ROTATE_SHIFT),
                         pass_id: cur_pass_id,
                         resource_start: 0,
                         resource_count: 0,

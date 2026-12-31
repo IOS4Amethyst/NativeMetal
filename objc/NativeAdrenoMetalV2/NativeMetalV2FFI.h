@@ -169,6 +169,10 @@ int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address,
                                    uint16_t comp_kind, uint16_t comp_flags,
                                    uint32_t pixel_offset, uint32_t pixel_pitch,
                                    uint32_t flag_pitch, uint32_t total_bytes);
+// 2-bit answer of the kernel's query (bits 10..11): 0 off, 1 apps, 2 every process.
+int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
+// The display shows the surface itself again (undoes nm_v2_resource_pair_ubwc_companion).
+int32_t nm_v2_resource_unpair_ubwc_anchor(NmV2Device *dev, uint64_t ios_id, uint32_t ios_gen, uint16_t ios_kind, uint16_t ios_flags);
 int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev,
                                            uint64_t ios_id, uint32_t ios_gen,
                                            uint16_t ios_kind, uint16_t ios_flags,
@@ -231,6 +235,11 @@ int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, 
                                       uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
                                       uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
                                       uint32_t width, uint32_t height);
+int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t src_id,
+                                              uint32_t src_gen, uint16_t src_kind,
+                                              uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen,
+                                              uint16_t dst_kind, uint16_t dst_flags, uint32_t width,
+                                              uint32_t height, uint32_t rot_mode);
 int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id,
                                           uint32_t shader_gen, uint16_t shader_kind,
                                           uint16_t shader_flags, uint64_t shader_offset,
