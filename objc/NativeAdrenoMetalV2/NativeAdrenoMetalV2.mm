@@ -10235,6 +10235,9 @@ static void nm_v2_register_spi_protocols(void);
     NMV2PhysRange _gpuRotPhysRange;
     uint8_t _gpuRotMode;               // 0 not turned; 1, 2, 3: 90, 180, 270 degrees
     BOOL _gpuRotLogicalInitialized;    // _res holds a picture: drawn completely, or copied back from the surface
+    BOOL _gpuRotSurfaceStale;          // drawn to since the last turned copy into the surface
+    BOOL _gpuRotFragmentReader;        // a fragment shader reads it: copy before the reading pass begins
+    NMV2Texture *_gpuRotReadTex;       // the surface as shaders read it: upright
     NMV2IoSurfaceRoot *_iosurfaceRoot; // Live refcounted direct IOSurface root BO holder
     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
@@ -24065,6 +24068,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
 }
 
 static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const char *, bool=false, bool * =nullptr);
+static BOOL nm_v2_gpu_rot_copy_to_surface(NMV2CommandBuffer *cb, NMV2Texture *rotRoot, BOOL allowSplit);
 
 @interface NMV2VideoLease : NSObject {
 @public
@@ -24653,6 +24657,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
             for (const NMV2CmdPhysAccess &a : accesses) {
                 if (a.gpuRotTex != nil && [a.gpuRotTex isKindOfClass:[NMV2Texture class]]) {
                     NMV2Texture *rotRoot = (NMV2Texture *)a.gpuRotTex;
+                    rotRoot->_gpuRotSurfaceStale = YES;
                     if (![_pendingGpuRotPresentTextures containsObject:rotRoot]) {
                         [_pendingGpuRotPresentTextures addObject:rotRoot];
                     }
@@ -26915,35 +26920,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             continue;
         }
         if (nmTex->_gpuRotLogicalInitialized) {
-            if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
-                std::vector<NMV2CmdPhysAccess> presentAcc;
-                presentAcc.push_back(NMV2CmdPhysAccess{
-                    nil, nmTex->_gpuRotPhysRange, nmTex->_gpuRotPhysView, YES});
-                if (![self _recordCommandAccesses:presentAcc allowSplit:!_inRenderPass outDidSplit:nullptr]) {
-                    return;
-                }
-            }
-            const int32_t rotRc = nm_v2_batch_blit_copy_texture_rotated(
-                _batch,
-                nmTex->_res.token_id,
-                nmTex->_res.token_generation,
-                nmTex->_res.token_kind,
-                nmTex->_res.token_flags,
-                nmTex->_gpuRotPhysView.token_id,
-                nmTex->_gpuRotPhysView.token_generation,
-                nmTex->_gpuRotPhysView.token_kind,
-                nmTex->_gpuRotPhysView.token_flags,
-                (uint32_t)nmTex->_desc.width,
-                (uint32_t)nmTex->_desc.height,
-                nmTex->_gpuRotMode);
-            if (rotRc != NM_V2_OK) {
-                NMV2_LOCK(self) {
-                    if (!_error) {
-                        _error = nm_make_error(rotRc, @"presentDrawable GPU A2D rotation blit failed");
-                    }
-                }
-                return;
-            }
+            if (!nm_v2_gpu_rot_copy_to_surface(self, nmTex, !_inRenderPass)) return;
         } else if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
             std::vector<NMV2CmdPhysAccess> presentAcc;
             presentAcc.push_back(NMV2CmdPhysAccess{
@@ -28116,6 +28093,78 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
     rotRoot->_gpuRotLogicalInitialized = YES;
     cb->_hasGpuCommands = YES;
     return YES;
+}
+
+// The turned copy of what was drawn so far into the surface. Nothing to do when nothing was drawn since the last one.
+static BOOL nm_v2_gpu_rot_copy_to_surface(NMV2CommandBuffer *cb, NMV2Texture *rotRoot, BOOL allowSplit) {
+    if (!rotRoot->_gpuRotLogicalInitialized || !rotRoot->_gpuRotSurfaceStale) return YES;
+    nm_v2_cb_retain_fast(cb, rotRoot);
+    if (rotRoot->_gpuRotPhysRange.byteExtent > 0ULL) {
+        std::vector<NMV2CmdPhysAccess> acc;
+        acc.push_back(NMV2CmdPhysAccess{nil, rotRoot->_gpuRotPhysRange, rotRoot->_gpuRotPhysView, YES});
+        if (![cb _recordCommandAccesses:acc allowSplit:allowSplit outDidSplit:nullptr]) return NO;
+    }
+    const int32_t rc = nm_v2_batch_blit_copy_texture_rotated(
+        cb->_batch,
+        rotRoot->_res.token_id, rotRoot->_res.token_generation, rotRoot->_res.token_kind, rotRoot->_res.token_flags,
+        rotRoot->_gpuRotPhysView.token_id, rotRoot->_gpuRotPhysView.token_generation,
+        rotRoot->_gpuRotPhysView.token_kind, rotRoot->_gpuRotPhysView.token_flags,
+        (uint32_t)rotRoot->_desc.width, (uint32_t)rotRoot->_desc.height, rotRoot->_gpuRotMode);
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(rc, @"turned copy into the screen buffer failed");
+        }
+        return NO;
+    }
+    rotRoot->_gpuRotSurfaceStale = NO;
+    cb->_hasGpuCommands = YES;
+    return YES;
+}
+
+// Before a shader reads the surface: bring it up to date. Only outside a render pass.
+static BOOL nm_v2_gpu_rot_sync_for_read(NMV2CommandBuffer *cb, NMV2Texture *rotRoot) {
+    if (!cb || !cb->_batch || cb->_inRenderPass || !rotRoot->_gpuRotLogicalInitialized || !rotRoot->_gpuRotSurfaceStale) return YES;
+    int32_t rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+    if (rc == NM_V2_OK) {
+        if (!nm_v2_gpu_rot_copy_to_surface(cb, rotRoot, YES)) return NO;
+        rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+    }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(rc, @"turned screen buffer: barrier before reading failed");
+        }
+        return NO;
+    }
+    return YES;
+}
+
+// What a shader gets when it reads a turned screen buffer. On Apple's GPUs only drawing is turned, reading returns the surface as it lies:
+// CoreAnimation turns its projection for such a buffer, but takes the background of glass from it with upright coordinates
+// (CA::OGL::MetalContext::capture_backdrop_surface_compute, 24A446). nil: the texture could not be made.
+static NMV2Texture *nm_v2_gpu_rot_read_texture(NMV2Texture *t, NMV2Texture *rotRoot) {
+    static NMV2Lock sReadTexLock;
+    const MTLPixelFormat format = t->_desc.pixelFormat;
+    NMV2Texture *made = nil;
+    NMV2_LOCK_RAW(sReadTexLock) {
+        made = rotRoot->_gpuRotReadTex;
+        if (!made || made->_desc.pixelFormat != format) {
+            const BOOL quarter = (rotRoot->_gpuRotMode & 1u) != 0u;
+            MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
+            d.textureType = MTLTextureType2D;
+            d.pixelFormat = format;
+            d.width = quarter ? rotRoot->_desc.height : rotRoot->_desc.width;
+            d.height = quarter ? rotRoot->_desc.width : rotRoot->_desc.height;
+            d.usage = MTLTextureUsageShaderRead;
+            d.storageMode = rotRoot->_desc.storageMode;
+            id<MTLTexture> n = [rotRoot->_device newTextureWithDescriptor:d iosurface:rotRoot->_iosurface plane:rotRoot->_iosurfacePlane];
+            made = [n isKindOfClass:[NMV2Texture class]] ? (NMV2Texture *)n : nil;
+            if (made) rotRoot->_gpuRotReadTex = made;
+            static std::atomic<uint32_t> sLogs{0u};
+            if (sLogs.fetch_add(1u, std::memory_order_relaxed) < 2u)
+                nm_v2_kernel_note_refusal(made ? "turned screen buffer read upright" : "turned screen buffer: no upright texture");
+        }
+    }
+    return made;
 }
 
 // Preserve prior linear frame contents when promoting a swapchain texture to a brand-new
@@ -29424,6 +29473,13 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         hasVisDesc = YES;
     }
 
+    if (__builtin_expect(_pendingGpuRotPresentTextures.count != 0, 0)) {
+        for (NMV2Texture *written in [_pendingGpuRotPresentTextures copy]) {
+            BOOL target = NO;
+            for (int i = 0; i < 8; ++i) target |= colorTextures[i] && nm_v2_texture_gpu_rot_root(colorTextures[i]) == written;
+            if (!target && written->_gpuRotFragmentReader && !nm_v2_gpu_rot_sync_for_read(self, written)) return nil;
+        }
+    }
     NMV2Texture *gpuRotClearRoots[16] = {};
     uint32_t gpuRotClearCount = 0u;
     for (int i = 0; i < 8; ++i) {
@@ -33083,7 +33139,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
     if (NMV2Texture *tRotRoot = nm_v2_texture_gpu_rot_root(t)) {
-        if (!tRotRoot->_gpuRotLogicalInitialized &&
+        NMV2Texture *readTex = _cmdBuf ? nm_v2_gpu_rot_read_texture(t, tRotRoot) : nil;
+        if (readTex) {
+            if (!nm_v2_gpu_rot_sync_for_read(_cmdBuf, tRotRoot)) return;
+            t = readTex;
+        } else if (!tRotRoot->_gpuRotLogicalInitialized &&
             !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, tRotRoot)) {
             return;
         }
@@ -35738,6 +35798,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    if (__builtin_expect(t->_gpuRotMode != 0u, 0)) {
+        if (NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(t)) {
+            rotRoot->_gpuRotFragmentReader = YES;
+            if (NMV2Texture *readTex = nm_v2_gpu_rot_read_texture(t, rotRoot)) t = readTex;
+        }
+    }
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
@@ -41273,6 +41339,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     tex->_gpuRotPhysRange = p0PhysRange;
                     tex->_gpuRotMode = rotMode;
                     tex->_gpuRotLogicalInitialized = NO;
+                    tex->_gpuRotSurfaceStale = YES;
                     tex->_desc = [desc copy];
                     tex->_hwSampleCount = 1u;
                     CFRetain(iosurface);
