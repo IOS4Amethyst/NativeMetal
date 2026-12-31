@@ -1557,6 +1557,11 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
     static uint32_t sCount = 0;
     const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
     if (service == MACH_PORT_NULL || !strncmp(msg, "SPI-", 4)) return;
+    // The renames' misses took all of a process's rows and left none for what came later in the boot: four of them are enough.
+    if (!strncmp(msg, "WS-UBWC", 7)) {
+        static std::atomic<uint32_t> sRenames{0};
+        if (sRenames.fetch_add(1u, std::memory_order_relaxed) >= 4u) return;
+    }
     static const char kLongName[] = "newTextureWithDescriptor:";
     if (!strncmp(msg, kLongName, sizeof(kLongName) - 1)) msg += sizeof(kLongName) - 1;
     char line[96];
