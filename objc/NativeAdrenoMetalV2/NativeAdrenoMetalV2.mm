@@ -2788,6 +2788,26 @@ __attribute__((constructor)) static void nm_v2_init_lrz_from_bootargs(void) {
     if (prog && !strcmp(prog, "backboardd") && !(cover && cover[0] == '0')) setenv("NM_A810_GMEM_BY_AREA", "1", 0);
 }
 
+// nm-triple=1: backboardd may draw the next picture while the last one is still on its way to the screen, for one refresh more delay.
+// CoreAnimation grants that by itself only when it expects a late picture (CA::WindowServer::IOMFBDisplay::can_update_, 24A446); this option makes
+// it the rule. Without it drawing and showing follow each other: 8.5 + 5 ms per picture in a 1080p60 video, more than one 120 Hz refresh.
+__attribute__((constructor)) static void nm_v2_init_ios_triple_from_bootargs(void) {
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "backboardd") != 0 || !nm_v2_bootarg_set("nm-triple=1")) return;
+    auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+    auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+    bool set = false;
+    for (unsigned i = 0; setOption && optionName && i < 1024u && !set; ++i) {
+        const char *name = optionName(i);
+        if (!name) break;   // past the last option
+        if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
+            setOption(i, true);
+            set = true;
+        }
+    }
+    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: overlapping pictures %{public}s", set ? "on" : "not found");
+}
+
 static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
 static std::atomic<uint64_t> gNmCaLastAskNs{0};
 static void (*gNmCaSetDebugOption)(unsigned, bool) = nullptr;
