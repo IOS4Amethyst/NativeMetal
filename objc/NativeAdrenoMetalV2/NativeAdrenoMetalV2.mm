@@ -24064,7 +24064,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
     }
 }
 
-static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const char *, bool=false);
+static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const char *, bool=false, bool * =nullptr);
 
 @interface NMV2VideoLease : NSObject {
 @public
@@ -28118,6 +28118,51 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
     return YES;
 }
 
+// Preserve prior linear frame contents when promoting a swapchain texture to a brand-new
+// blank UBWC4 companion right before a partial-damage pass (MTLLoadActionLoad, partial blit,
+// or compute write). Without this copy, un-redrawn regions (e.g. Lock Screen clock) are wiped.
+static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+                                               NMV2Texture *baseTex,
+                                               const NmV2ResourceInfo &prevLinear,
+                                               const NMV2PhysRange &prevLinearRange) {
+    if (!cb || !cb->_batch || cb->_inRenderPass || !baseTex ||
+        baseTex->_layout != NM_LAYOUT_UBWC_4 ||
+        prevLinear.token_id == 0ULL || baseTex->_res.token_id == 0ULL) {
+        return;
+    }
+    nm_v2_cb_retain_fast(cb, baseTex);
+    std::vector<NMV2CmdPhysAccess> copyAcc;
+    if (prevLinearRange.byteExtent > 0ULL) {
+        copyAcc.push_back(NMV2CmdPhysAccess{nil, prevLinearRange, prevLinear, NO});
+    }
+    nm_v2_append_texture_accesses(copyAcc, baseTex, YES);
+    if (!copyAcc.empty() &&
+        ![cb _recordCommandAccesses:copyAcc allowSplit:NO outDidSplit:nullptr]) {
+        return;
+    }
+    const auto &dst = baseTex->_res;
+    int32_t rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_blit_copy_texture(
+            cb->_batch,
+            prevLinear.token_id, prevLinear.token_generation,
+            prevLinear.token_kind, prevLinear.token_flags,
+            dst.token_id, dst.token_generation,
+            dst.token_kind, dst.token_flags,
+            (uint32_t)baseTex->_desc.width, (uint32_t)baseTex->_desc.height);
+    }
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
+    }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) {
+                cb->_error = nm_make_error(rc, @"UBWC promotion linear-to-compressed preserve copy failed");
+            }
+        }
+    }
+}
+
 // v354: Hot-promote a WindowServer 'BGRA' display swapchain NMV2Texture (and any pixel-format
 // child view) to WC UBWC 4.0 once SM8650 DPU directSlot confirms its physical backing via "DPUQ".
 // Counts distinct command buffers (not per-pass) so multi-pass Frame 1 never exhausts retries
@@ -28125,7 +28170,7 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
 // (screencapture / ScreenCaptureKit / CGDisplayCreateImage) never appear in directSlots[], so
 // they stay 100% linear and CPU-readable.
 static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, const char *srcTag,
-                                             bool presenting) {
+                                             bool presenting, bool *outCreatedNewCompanion) {
     if (!tex || !tex->_wsUbwcCandidate) return;
     NMV2Texture *baseTex = tex;
     while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
@@ -28190,6 +28235,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             uint32_t compId = 0u;
             uint64_t compAddr = 0ULL;
             int32_t rootRc = NM_V2_OK;
+            bool createdNewComp = false;
             // Reuse existing paired companion if another wrapper already created one for this IOSurface.
             CFTypeRef existingIdVal = IOSurfaceCopyValue(baseTex->_iosurface, CFSTR("Opd2404UbwcSurfId"));
             if (existingIdVal) {
@@ -28292,6 +28338,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                                 [st _attachUbwcAnchorSurface:baseTex->_iosurface toRoot:compRoot];
                                 IOSurfaceSetValue(baseTex->_iosurface, CFSTR("Opd2404UbwcSurfId"),
                                                   (__bridge CFNumberRef)@((int64_t)compId));
+                                createdNewComp = true;
                             } else {
                                 [st _releaseIoSurfaceRoot:compRoot];
                                 compRoot = nil;
@@ -28332,6 +28379,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             const uint32_t oldBaseSlot = __atomic_exchange_n(&baseTex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
             if (oldBaseSlot != 0u) [st _freeTier2TexSlot:oldBaseSlot];
             baseTex->_wsUbwcCandidate = NO;
+            if (createdNewComp && outCreatedNewCompanion) *outCreatedNewCompanion = true;
             if (nm_v2_trace_dpu_ios())
                 fprintf(stderr,"DPU_COMPANION sid=%u via=%s companion=%u bytes=%llu\n",
                         unsigned(IOSurfaceGetID(baseTex->_iosurface)),srcTag,compId,
@@ -28468,7 +28516,15 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         NMV2Texture *tex = (NMV2Texture *)texObj;
         nm_v2_tex_ensure_pod(tex);
         if (__builtin_expect(i == 0u && tex->_wsUbwcCandidate && att.level == 0u && att.slice == 0u, 0)) {
-            nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren");
+            NMV2Texture *baseTex = tex;
+            while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+            const NmV2ResourceInfo prevLinear = baseTex->_res;
+            const NMV2PhysRange prevRange = baseTex->_physRange;
+            bool createdNewComp = false;
+            nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren", false, &createdNewComp);
+            if (createdNewComp && att.loadAction == MTLLoadActionLoad) {
+                nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
+            }
         }
         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
@@ -30180,7 +30236,18 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
     }
     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
-        nm_v2_try_promote_ws_ubwc_texture(d, (uint64_t)(uintptr_t)_cmdBuf, "blit");
+        NMV2Texture *baseTex = d;
+        while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+        const NmV2ResourceInfo prevLinear = baseTex->_res;
+        const NMV2PhysRange prevRange = baseTex->_physRange;
+        bool createdNewComp = false;
+        nm_v2_try_promote_ws_ubwc_texture(d, (uint64_t)(uintptr_t)_cmdBuf, "blit", false, &createdNewComp);
+        const BOOL fullOverwrite = (destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
+                                    sourceSize.width >= baseTex->_desc.width &&
+                                    sourceSize.height >= baseTex->_desc.height);
+        if (createdNewComp && !fullOverwrite) {
+            nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
+        }
     }
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
@@ -33022,7 +33089,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     }
     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
-        nm_v2_try_promote_ws_ubwc_texture(t, (uint64_t)(uintptr_t)_cmdBuf, "cs");
+        NMV2Texture *baseTex = t;
+        while (baseTex->_parentTexture) baseTex = baseTex->_parentTexture;
+        const NmV2ResourceInfo prevLinear = baseTex->_res;
+        const NMV2PhysRange prevRange = baseTex->_physRange;
+        bool createdNewComp = false;
+        nm_v2_try_promote_ws_ubwc_texture(t, (uint64_t)(uintptr_t)_cmdBuf, "cs", false, &createdNewComp);
+        if (createdNewComp) {
+            nm_v2_copy_promoted_linear_to_ubwc(_cmdBuf, baseTex, prevLinear, prevRange);
+        }
     }
     if (_boundTextures[index] == t) return;
     _boundTextures[index] = t;
