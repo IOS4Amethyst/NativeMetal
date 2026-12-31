@@ -24677,8 +24677,6 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     }
 
     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
-
-    NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
     BOOL anyShadow = NO;
     BOOL anySyncDirect = NO;
     BOOL anyExtIosWrite = NO;
