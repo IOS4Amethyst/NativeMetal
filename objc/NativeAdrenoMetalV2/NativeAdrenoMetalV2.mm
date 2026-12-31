@@ -12783,6 +12783,52 @@ static inline NMV2Texture *nm_v2_texture_gpu_rot_root(__unsafe_unretained NMV2Te
     return nil;
 }
 
+// Test images only: the lock screen has no wallpaper while the phone lies on its side (grey, kaud s13 to s15) although the wallpaper's process
+// draws. Which big pictures does the compositor read then, and is there anything in them? One row per picture, at most five: how (r read by
+// backboardd, w drawn by the wallpaper), size, format, layout, surface, purgeable state and three of its pixels, 400 ms later.
+#if !TARGET_OS_OSX
+static std::atomic<bool> gNmV2SideTrace{false};
+static void nm_v2_side_trace(char how, __unsafe_unretained NMV2Texture *tex) {
+    static NMV2Lock sLock;
+    static uint64_t sSeen[5];
+    static uint32_t sCount = 0u;
+    if (!tex || (uint64_t)tex->_desc.width * tex->_desc.height < 1000000ull) return;
+    __unsafe_unretained NMV2Texture *cur = tex;
+    for (uint32_t d = 0; d < 16u && !cur->_iosurface && cur->_parentTexture; ++d) cur = cur->_parentTexture;
+    IOSurfaceRef surface = cur->_iosurface;
+    const uint64_t key = (uint64_t)(surface ? IOSurfaceGetID(surface) : 0u) << 32 | (uint64_t)tex->_desc.pixelFormat << 16 | tex->_desc.width;
+    NMV2_LOCK_RAW(sLock) {
+        for (uint32_t i = 0; i < sCount; ++i) if (sSeen[i] == key) return;
+        if (sCount == 5u) return;
+        sSeen[sCount++] = key;
+    }
+    const uint32_t w = (uint32_t)tex->_desc.width, h = (uint32_t)tex->_desc.height, format = (uint32_t)tex->_desc.pixelFormat, layout = (uint32_t)tex->_layout;
+    if (surface) CFRetain(surface);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * (int64_t)NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        uint32_t state = 9u, pixels[3] = {0u, 0u, 0u};
+        if (surface) {
+            if (IOSurfaceSetPurgeable(surface, kIOSurfacePurgeableKeepCurrent, &state) != kIOReturnSuccess) state = 8u;
+            if (state == kIOSurfacePurgeableNonVolatile &&
+                IOSurfaceLock(surface, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, nullptr) == kIOReturnSuccess) {
+                const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
+                const size_t bytes = IOSurfaceGetAllocSize(surface);
+                for (uint32_t i = 0; base && bytes > 64u && i < 3u; ++i) memcpy(&pixels[i], base + ((bytes / 4u * (i + 1u)) & ~(size_t)15), 4);
+                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync, nullptr);
+            }
+            CFRelease(surface);
+        }
+        char row[96];
+        snprintf(row, sizeof(row), "side %c %ux%u f%u L%u s%u p%u %08x %08x %08x", how, w, h, format, layout, (uint32_t)(key >> 32), state,
+                 pixels[0], pixels[1], pixels[2]);
+        nm_v2_kernel_note_refusal(row);
+    });
+}
+static bool nm_v2_side_trace_drawer(void) {
+    static const bool on = nm_v2_trace_steps() && !strncmp(getprogname() ?: "", "MercuryPoster", 13);
+    return on;
+}
+#endif
+
 static inline BOOL nm_v2_texture_effective_phys_range(NMV2Texture *tex, NMV2PhysRange *outRange) {
     if (!tex || !outRange || tex->_gpuRotMode != 0u) return NO;
     if (tex->_iosurfaceShadowRoot) {
@@ -29525,6 +29571,10 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             if (!target && written->_gpuRotFragmentReader && !nm_v2_gpu_rot_sync_for_read(self, written)) return nil;
         }
     }
+#if !TARGET_OS_OSX
+    if (__builtin_expect(nm_v2_side_trace_drawer(), 0) && colorTextures[0] && colorTextures[0]->_desc.width > colorTextures[0]->_desc.height)
+        nm_v2_side_trace('w', colorTextures[0]);
+#endif
     NMV2Texture *gpuRotClearRoots[16] = {};
     uint32_t gpuRotClearCount = 0u;
     for (int i = 0; i < 8; ++i) {
@@ -35850,6 +35900,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     }
     if (_slots->fragmentTextures[index] == t) return;
+#if !TARGET_OS_OSX
+    if (__builtin_expect(gNmV2SideTrace.load(std::memory_order_relaxed), 0)) nm_v2_side_trace('r', t);
+#endif
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
     else _fsTexMaskHi |= (1ULL << (index - 64u));
@@ -41408,6 +41461,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                  (unsigned long)desc.width, (unsigned long)desc.height, planeWidth, planeHeight, (unsigned)rotMode,
                                  packed ? "compressed" : "plain");
                         nm_v2_kernel_note_refusal(row);
+#if !TARGET_OS_OSX
+                        if (rotMode != 4u && nm_v2_trace_steps()) gNmV2SideTrace.store(true, std::memory_order_relaxed);
+#endif
                     }
                     st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
                     NMV2Texture *tex = packed ?: [[NMV2Texture alloc] init];
