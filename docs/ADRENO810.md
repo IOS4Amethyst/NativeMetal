@@ -90,9 +90,7 @@ developer's machine.
 - **Not run on hardware.** Everything here is checked on the host only.
 - **Tiles have not run on hardware.** The GMEM layout is Mesa's (`fd6_gmem_cache.h`: 0x80000 usable bytes, 32x16 tile
   alignment). Missing: visibility binning, depth, MSAA (`msaa4x_vp16` fails with -12) and framebuffer fetch.
-- **CCU/VPC layout (UNCONFIRMED).** Mesa's `a8xx_gen1` sysmem sizes total
-  608 KiB, more than the A810's 576 KiB GMEM, so the depth CCU is cut to HALF.
-  Mesa itself uses FULL depth for the A810; capture what the blob does.
+- **CCU/VPC layout.** Same as Mesa's A810 entry (small VPC bucket: 448 KiB with both CCUs at FULL, `a8xx_config.hpp`).
 - **GMEM size** 0x90000 comes from NativeAdreno's profile.
 - **Sampler "no mipmap"** is mapped to A8XX `MIPMAPING_DIS` (guess).
 - **SSBO metadata words** 7/8/11/12 are copied unchanged from the A6XX layout.

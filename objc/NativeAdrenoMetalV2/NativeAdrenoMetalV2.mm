@@ -10255,7 +10255,7 @@ static void nm_v2_register_spi_protocols(void);
     // way iOS draws, and every command buffer that wrote to it ends with a turned copy into the surface. From UniXNU/NativeMetal (f99ddcd, 100be55).
     NmV2ResourceInfo _gpuRotPhysView;  // the surface as it is
     NMV2PhysRange _gpuRotPhysRange;
-    uint8_t _gpuRotMode;               // 0 not turned; 1, 2, 3: 90, 180, 270 degrees
+    uint8_t _gpuRotMode;               // 0 not turned; 1, 2, 3: 90, 180, 270 degrees; 4: a private picture that lies as the surface does
     BOOL _gpuRotLogicalInitialized;    // _res holds a picture: drawn completely, or copied back from the surface
     BOOL _gpuRotSurfaceStale;          // drawn to since the last turned copy into the surface
     BOOL _gpuRotFragmentReader;        // a fragment shader reads it: copy before the reading pass begins
@@ -24102,6 +24102,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
 
 static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const char *, bool=false, bool * =nullptr);
 static BOOL nm_v2_gpu_rot_copy_to_surface(NMV2CommandBuffer *cb, NMV2Texture *rotRoot, BOOL allowSplit);
+static BOOL nm_v2_gpu_rot_sync_for_read(NMV2CommandBuffer *cb, NMV2Texture *rotRoot);
 
 @interface NMV2VideoLease : NSObject {
 @public
@@ -24548,6 +24549,12 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
+    if (__builtin_expect(_pendingGpuRotPresentTextures.count != 0 && !_inRenderPass, 0)) {
+        // Whoever waits for the event may read the surface.
+        for (NMV2Texture *written in [_pendingGpuRotPresentTextures copy]) {
+            if (written->_gpuRotMode == 4u) (void)nm_v2_gpu_rot_sync_for_read(self, written);
+        }
+    }
     BOOL hasPendingShadowWrite = NO;
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return;
@@ -26952,6 +26959,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             nmTex->_gpuRotMode == 0u) {
             continue;
         }
+        if (nmTex->_gpuRotMode == 4u) {   // no screen buffer: only the copy, with its barriers
+            if (!nm_v2_gpu_rot_sync_for_read(self, nmTex)) return;
+            continue;
+        }
         if (nmTex->_gpuRotLogicalInitialized) {
             if (!nm_v2_gpu_rot_copy_to_surface(self, nmTex, !_inRenderPass)) return;
         } else if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
@@ -28063,7 +28074,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
 }
 
 static inline uint8_t nm_v2_inverse_rot_mode(uint8_t rotMode) {
-    return (rotMode == 0u) ? 0u : (uint8_t)((4u - (rotMode & 3u)) & 3u);
+    return (rotMode & 3u) == 0u ? rotMode : (uint8_t)(4u - (rotMode & 3u));   // 4 stays 4
 }
 
 // Initialize a newly wrapped GPU-rotated texture's owned logical BO (`rotRoot->_res`) by
@@ -28110,7 +28121,7 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
             rotRoot->_res.token_flags,
             physW,
             physH,
-            invRotMode);
+            invRotMode & 3u);
     }
     if (rc == NM_V2_OK) {
         rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
@@ -28142,7 +28153,7 @@ static BOOL nm_v2_gpu_rot_copy_to_surface(NMV2CommandBuffer *cb, NMV2Texture *ro
         rotRoot->_res.token_id, rotRoot->_res.token_generation, rotRoot->_res.token_kind, rotRoot->_res.token_flags,
         rotRoot->_gpuRotPhysView.token_id, rotRoot->_gpuRotPhysView.token_generation,
         rotRoot->_gpuRotPhysView.token_kind, rotRoot->_gpuRotPhysView.token_flags,
-        (uint32_t)rotRoot->_desc.width, (uint32_t)rotRoot->_desc.height, rotRoot->_gpuRotMode);
+        (uint32_t)rotRoot->_desc.width, (uint32_t)rotRoot->_desc.height, rotRoot->_gpuRotMode & 3u);
     if (rc != NM_V2_OK) {
         NMV2_LOCK(cb) {
             if (!cb->_error) cb->_error = nm_make_error(rc, @"turned copy into the screen buffer failed");
@@ -28175,6 +28186,7 @@ static BOOL nm_v2_gpu_rot_sync_for_read(NMV2CommandBuffer *cb, NMV2Texture *rotR
 // CoreAnimation turns its projection for such a buffer, but takes the background of glass from it with upright coordinates
 // (CA::OGL::MetalContext::capture_backdrop_surface_compute, 24A446). nil: the texture could not be made.
 static NMV2Texture *nm_v2_gpu_rot_read_texture(NMV2Texture *t, NMV2Texture *rotRoot) {
+    if (rotRoot->_gpuRotMode == 4u) return nil;   // the picture lies as the surface does: read it itself
     static NMV2Lock sReadTexLock;
     const MTLPixelFormat format = t->_desc.pixelFormat;
     NMV2Texture *made = nil;
@@ -35833,7 +35845,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!t) return;
     if (__builtin_expect(t->_gpuRotMode != 0u, 0)) {
         if (NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(t)) {
-            rotRoot->_gpuRotFragmentReader = YES;
+            rotRoot->_gpuRotFragmentReader = rotRoot->_gpuRotMode != 4u;
             if (NMV2Texture *readTex = nm_v2_gpu_rot_read_texture(t, rotRoot)) t = readTex;
         }
     }
@@ -39012,6 +39024,21 @@ static BOOL nm_v2_renderer_wants_raw_video(const void *returnAddress) {
 #endif
 }
 
+// A canvas of WebGL: ANGLE wraps the page's IOSurface and draws a whole 3D scene into it, layer over layer, 10 ms for 1024x1024 in the
+// aquarium. Plain memory costs several times what a compressed picture does (see tilesPayPacked), so ANGLE gets _gpuRotMode 4: a private
+// compressed picture that is not turned, copied into the surface at the end of every command buffer and before every event it signals.
+// Safari's own page tiles stay as they are: few draws, the copy would cost more than it saves. nm-canvas=0 turns it off.
+static BOOL nm_v2_wants_private_canvas(const void *returnAddress, MTLTextureDescriptor *desc, uint32_t chipId) {
+    if (chipId != NM_ADRENO810_CHIP_ID || !nm_v2_is_webkit_gpu()) return NO;
+    static const bool sOff = nm_v2_bootarg_set("nm-canvas=0");
+    if (sOff || (uint64_t)desc.width * desc.height < 256u * 1024u || (desc.usage & MTLTextureUsageShaderWrite) != 0) return NO;
+    Dl_info info = {};
+    if (!dladdr(ptrauth_strip(returnAddress, ptrauth_key_return_address), &info) || !info.dli_fname || !strstr(info.dli_fname, "ANGLE")) return NO;
+    static std::atomic<bool> sTold{false};
+    if (!sTold.exchange(true, std::memory_order_relaxed)) nm_v2_kernel_note_refusal("canvas drawn compressed", true);
+    return YES;
+}
+
 // WebGL 2: iOS 27's ANGLE answers rx::DisplayMtl::getMaxSupportedESVersion() with supportsFamily:Apple4 ? 3.0 : 2.0, so Safari
 // had no "webgl2" at all. OpenGL ES 3.0 needs none of Apple4's tile hardware. ANGLE asks for Apple4 in three more places (two
 // features and one cap) and those must keep hearing NO, so the question is told by what the caller does with the answer: the
@@ -41228,9 +41255,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
     // A screen buffer to be drawn turned (_gpuRotMode). Anything else about a rotation is not handled: the bounds check below refuses it.
     const size_t planeWidth = (planeCount > 0) ? IOSurfaceGetWidthOfPlane(iosurface, plane) : IOSurfaceGetWidth(iosurface);
-    const uint8_t rotMode = (!bindBiPlanarYCbCr && !p0NeedsShadow && planeCount <= 1u && fmt != NM_FMT_NONE &&
+    uint8_t rotMode = (!bindBiPlanarYCbCr && !p0NeedsShadow && planeCount <= 1u && fmt != NM_FMT_NONE &&
                              nm_v2_bytes_per_pixel(fmt) == 4u && (desc.usage & MTLTextureUsageRenderTarget) != 0)
         ? nm_v2_resolve_iosurface_rot_mode(nm_v2_desc_rotation(desc), (size_t)desc.width, (size_t)desc.height, planeWidth, planeHeight) : 0u;
+#if !TARGET_OS_OSX
+    if (rotMode == 0u && !bindBiPlanarYCbCr && !p0NeedsShadow && planeCount <= 1u && (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_RGBA8_UNORM) &&
+        (desc.usage & MTLTextureUsageRenderTarget) != 0 && desc.width == planeWidth && desc.height == planeHeight &&
+        nm_v2_wants_private_canvas(__builtin_extract_return_addr(__builtin_return_address(0)), desc, st->_devInfo.chip_id)) rotMode = 4u;
+#endif
     BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
 
     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
@@ -41296,7 +41328,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                      wantGpuReadOnly:NO
                                                                outRc:&rootRc
                                                     outAliasConflict:nullptr];
-        if (root) {
+        if (root && rotMode != 4u) {
             // The display must read this surface again, not the compressed picture that stood in for it while the phone was upright. The companion
             // itself goes with the last upright texture; turned back, the next one is made afresh.
             IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404UbwcSurfId"));
@@ -41371,7 +41403,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     static std::atomic<uint32_t> sRotLogs{0u};
                     if (sRotLogs.fetch_add(1u, std::memory_order_relaxed) < 2u) {
                         char row[160];
-                        snprintf(row, sizeof(row), "turned screen buffer %lux%lu on %zux%zu, mode %u, %s",
+                        snprintf(row, sizeof(row), "%s %lux%lu on %zux%zu, mode %u, %s",
+                                 rotMode == 4u ? "canvas" : "turned screen buffer",
                                  (unsigned long)desc.width, (unsigned long)desc.height, planeWidth, planeHeight, (unsigned)rotMode,
                                  packed ? "compressed" : "plain");
                         nm_v2_kernel_note_refusal(row);
