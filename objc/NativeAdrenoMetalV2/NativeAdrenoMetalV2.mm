@@ -2785,6 +2785,8 @@ __attribute__((constructor)) static void nm_v2_init_lrz_from_bootargs(void) {
     if (nm_v2_bootarg_set("nm-lrz=0")) setenv("NATIVE_METAL_DISABLE_LRZ", "1", 0);
     // Adreno 810 tiled drawing (off by default).
     if (nm_v2_bootarg_set("nm-gmem=1")) setenv("NM_A810_GMEM", "1", 0);
+    // Test switch: tiles also for passes that read back the picture they draw into.
+    if (nm_v2_bootarg_set("nm-fetch=1")) setenv("NM_A810_FETCH_TILES", "1", 0);
     // The compositor's encoder knows how much each pass paints and picks the direct ones itself (_dropHiddenDraws).
     const char *prog = getprogname(), *cover = getenv("NM_V2_COVER");
     if (prog && !strcmp(prog, "backboardd") && !(cover && cover[0] == '0')) setenv("NM_A810_GMEM_BY_AREA", "1", 0);
@@ -12083,6 +12085,15 @@ static bool nm_v2_packed_tile_rule(void) {
     return true;
 }
 
+// nm-fetch=1: the compositor's passes that read back their own picture are tiled, in the same 48 of 64 s as the rule above.
+static bool nm_v2_fetch_tiles(void) {
+    static const bool sOn = []() {
+        const char *e = getenv("NM_A810_FETCH_TILES");
+        return e && !strcmp(e, "1");
+    }();
+    return sOn && nm_v2_packed_tile_rule();
+}
+
 struct NMV2RenderSlotTable {
     MTLViewport viewports[kNMV2MaxViewports];
     MTLScissorRect scissors[kNMV2MaxViewports];
@@ -12593,6 +12604,7 @@ struct NMV2SingleSampleResolveCopy {
     NSUInteger _visibilityOffset;
     std::vector<nm_v2_cover::Draw> _coverDraws; // the compositor's draws in this pass, for _dropHiddenDraws
     uint32_t _coverUnread;
+    uint32_t _coverFetch;  // draws that read back the picture they draw into
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
@@ -37284,6 +37296,7 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
     bool plain = _colorAttachments[0] && !_depthAttachment && !_stencilAttachment;
     for (uint32_t i = 1u; i < 8u; ++i) plain = plain && !_colorAttachments[i];
     __unsafe_unretained NMV2RenderPipelineState *pso = _pipeline;
+    if (pso->_fsFbFetchMask) ++_coverFetch;
     const bool strip = draw->draw_prim_type == NM_PRIM_TRIANGLE_STRIP;
     nm_v2_cover::Draw d = {};
     const uint8_t *matrix = nullptr, *config = nullptr;
@@ -37357,6 +37370,13 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
                 (void)nm_v2_batch_set_pass_areas(_cmdBuf->_batch, nm_v2_cover::packed(areas.touched), nm_v2_cover::packed(areas.filled));
             }
         }
+        // Drawn directly, each of these draws waits until the picture so far is in memory and reads it from there.
+        if (_coverFetch && !nm_v2_fetch_tiles()) {
+            tiles = false;
+        } else if (!tiles && _coverFetch && recorded - dropped >= 2u) {
+            tiles = true;
+            if (areasKnown) (void)nm_v2_batch_set_pass_areas(_cmdBuf->_batch, nm_v2_cover::packed(areas.touched), nm_v2_cover::packed(areas.filled));
+        }
         if (!tiles) (void)nm_v2_batch_set_pass_direct(_cmdBuf->_batch);
         (tiles ? sTiles : sDirect).fetch_add(1u, std::memory_order_relaxed);
     }
@@ -37396,6 +37416,7 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
 #endif
     (void)dropped;
     _coverUnread = 0u;
+    _coverFetch = 0u;
     _coverDraws.clear();
 }
 
@@ -38115,7 +38136,7 @@ regularIndexed:
     _lastRecordedReadIbEnd = 0ULL;
     if (_cmdBuf && _cmdBuf->_batch) {
         if (!_coverDraws.empty()) [self _dropHiddenDraws];
-        else if (nm_v2_tiles_by_area() && nm_v2_batch_pass_draw_count(_cmdBuf->_batch) < 4u) (void)nm_v2_batch_set_pass_direct(_cmdBuf->_batch);
+        else if (nm_v2_tiles_by_area() && (nm_v2_batch_pass_draw_count(_cmdBuf->_batch) < 4u || (_coverFetch && !nm_v2_fetch_tiles()))) (void)nm_v2_batch_set_pass_direct(_cmdBuf->_batch);
         const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];

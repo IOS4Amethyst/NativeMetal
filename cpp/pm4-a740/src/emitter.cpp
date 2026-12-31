@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "pm4_a740/a8xx_config.hpp"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
@@ -626,7 +627,11 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             // clear DW3 array_pitch for 1-layer GMEM (matching Mesa tu_cmd_buffer.cc:2953).
 #if NM_PM4_IS_GEN8
             // A8XX layout: TILE_MODE in DW4, SWAP/FMT in DW3, ARRAY_SLICE_OFFSET in DW7.
-            // Not reached today: the Gen8 build has no GMEM plan (sysmem only).
+            // With TILE6_2 the Gen8 address is the bare offset in tile memory, without the window's base (Mesa
+            // tu_emit_input_attachments). The packer refuses address 0, so the base goes in above and comes out here.
+            const uint64_t gmem_off = gmem_plan->color_gmem_offset[i];
+            dst[0] = static_cast<uint32_t>(gmem_off) & 0xFFFFFFC0u;
+            dst[1] &= ~0x1FFFFu;
             dst[4] = (dst[4] & ~0x3u) | static_cast<uint32_t>(TILE6_2);
             dst[3] = (dst[3] & ~0x300u) | (static_cast<uint32_t>(WZYX) << 8u);
             if (att.pixel_format == NM_FMT_A1BGR5_UNORM) {
@@ -4205,7 +4210,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             return e && e[0] == '1' && e[1] == '\0';
                         }();
                         const uint32_t least_draws = sByArea ? 2u : rp.colors[0].load_action == NM_LOAD_ACTION_LOAD ? 4u : 3u;
-                        if (facts.draws < least_draws || facts.draws > 48u || facts.fb_mask || facts.fb_barriers ||
+                        if (facts.draws < least_draws || facts.draws > 48u ||
+                            ((facts.fb_mask || facts.fb_barriers) && !nm::pm4::a8xx::a810_fetch_tiles_enabled()) ||
                             facts.indirect || raster_order_feedback || pass_has_uav_writes ||
                             plan.total_tiles < 2u || plan.total_tiles > 64u) {
                             if (!can_fallback_to_sysmem(rp)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
@@ -5859,7 +5865,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 !rp.has_depth_stencil &&
                                 fb_has_loaded_color &&
                                 (gmem_active_tiles >= 2u || fb_rp_pixels >= 500000ULL);
-                            if (!pre_vsc_fb_guard_disabled() &&
+                            // The A810 has weighed these passes already (NM_A810_FETCH_TILES).
+                            if (!NM_PM4_IS_GEN8 && !pre_vsc_fb_guard_disabled() &&
                                 !a750_linear_heavy_fb_keep_gmem &&
                                 !a750_vsc_fb_keep_gmem &&
                                 (fb_persistent_1x_ok ||

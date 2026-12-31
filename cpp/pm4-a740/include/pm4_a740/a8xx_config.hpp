@@ -97,6 +97,15 @@ inline bool a810_gmem_enabled() {
     return on;
 }
 
+// Passes that read back the picture they draw into (framebuffer fetch) may be tiled too: boot argument nm-fetch=1.
+inline bool a810_fetch_tiles_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("NM_A810_FETCH_TILES");
+        return e && e[0] == '1' && a810_gmem_enabled();
+    }();
+    return on;
+}
+
 // Mesa a8xx_base_raw_magic_regs, minus TPL1_PS_ROTATION_CNTL which
 // tu6_init_static_regs rewrites to 0 straight after.
 struct RawReg {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Emits screen-sized passes like a compositor's (1220x2712 BGRA8, linear, 5120-byte rows): five blended layers over a
+//! `fetch` as second argument: the same in RGBA16F, and every draw reads back the picture it draws into.
 //! loaded and over a cleared picture, a single-draw pass and one of two draws (tiles only with NM_A810_GMEM_BY_AREA=1). For checking Adreno 810 tiled drawing on the host.
 
 use std::env;
@@ -20,6 +21,7 @@ fn main() {
     let out_path = env::args()
         .nth(1)
         .expect("usage: emit_a810_screen_batch <out.batch>");
+    let fetch = env::args().nth(2).as_deref() == Some("fetch");
     let as_gen = 7u64;
     let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
     let mut cache = CacheOwnershipTracker::default();
@@ -58,24 +60,24 @@ fn main() {
     let color = reg
         .register_resource(
             NmResourceDescriptor {
-                pixel_format: PixelFormat::Bgra8Unorm as u16,
+                pixel_format: if fetch { PixelFormat::Rgba16Float } else { PixelFormat::Bgra8Unorm } as u16,
                 width: 1220,
                 height: 2712,
-                stride_bytes: 5120,
-                ..mk_buf(1, ADRENO740_VA_START + 0x0300_0000, 5120 * 2712, ResourceKind::Texture2D, true)
+                stride_bytes: if fetch { 10240 } else { 5120 },
+                ..mk_buf(1, ADRENO740_VA_START + 0x0300_0000, if fetch { 10240 } else { 5120 } * 2712, ResourceKind::Texture2D, true)
             },
             None,
             None,
         )
         .unwrap();
     let vs = reg
-        .register_resource(mk_buf(3, ADRENO740_VA_START + 0x0480_0000, 4096, ResourceKind::ShaderBinary, false), None, None)
+        .register_resource(mk_buf(3, ADRENO740_VA_START + 0x0580_0000, 4096, ResourceKind::ShaderBinary, false), None, None)
         .unwrap();
     let fs = reg
-        .register_resource(mk_buf(4, ADRENO740_VA_START + 0x0480_4000, 4096, ResourceKind::ShaderBinary, false), None, None)
+        .register_resource(mk_buf(4, ADRENO740_VA_START + 0x0580_4000, 4096, ResourceKind::ShaderBinary, false), None, None)
         .unwrap();
     let vb = reg
-        .register_resource(mk_buf(5, ADRENO740_VA_START + 0x0490_0000, 4096, ResourceKind::Buffer, false), None, None)
+        .register_resource(mk_buf(5, ADRENO740_VA_START + 0x0590_0000, 4096, ResourceKind::Buffer, false), None, None)
         .unwrap();
 
     let mut plan = CommandPlan::new(
@@ -102,7 +104,7 @@ fn main() {
         fs_full_regs: 4,
         fs_half_regs: 2,
         fs_branchstack: 1,
-        fs_flags: 0,
+        fs_flags: if fetch { 1 << 8 } else { 0 },
         vpc_stride: 8,
         pos_loc: 0,
         psize_loc: 255,
@@ -124,7 +126,7 @@ fn main() {
         src_alpha_factor: BlendFactor::One,
         dst_alpha_factor: BlendFactor::OneMinusSrcAlpha,
         alpha_blend_op: BlendOp::Add,
-        mrt0_format: PixelFormat::Bgra8Unorm as u16,
+        mrt0_format: if fetch { PixelFormat::Rgba16Float } else { PixelFormat::Bgra8Unorm } as u16,
         ps_output_regid: 0,
         ps_sysval_regs: 0,
     };
@@ -178,6 +180,9 @@ fn main() {
         .unwrap();
         plan.set_depth_stencil_state(DepthStencilState::default()).unwrap();
         for _ in 0..draws {
+            if fetch {
+                plan.explicit_barrier_ex(true, false, true);
+            }
             plan.draw_primitives(PrimitiveType::TriangleList, 0, 6, 1, 0).unwrap();
         }
         plan.end_render_pass().unwrap();
