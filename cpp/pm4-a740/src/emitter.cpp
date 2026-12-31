@@ -1482,6 +1482,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint16_t bin_vfd_dst_regid[16]{};
         uint32_t prof_fs_stats = 0u;
         uint32_t prof_draw_fs = 0u;     // fs_stats of the bound pipeline alone
+        bool prof_draw_fetch = false;   // it reads the picture it draws into
         bool prof_draw_blend = false;   // it blends or writes only some channels of colour 0
         uint32_t prof_draw_tex = ~0u;   // table << 16 | descriptor it prefetches first
         // Framebuffer-fetch SB6_FS_TEX placement. The SP_UPDATE_CNTL(.fs_state = 1) written by
@@ -2451,6 +2452,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (reads_fb) fl |= (1u << 25u);
                     pstate.prof_draw_fs = f_reg | (h_reg << 6u) | (ilen << 17u) | (is_kill ? (1u << 15u) : 0u) |
                                           (reads_fb ? (1u << 25u) : 0u);
+                    pstate.prof_draw_fetch = reads_fb;
                     pstate.prof_draw_blend = (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u)
                         ? (mrt_ext_ptr->mrts[0].blend_enable != 0u ||
                            (mrt_ext_ptr->mrts[0].color_write_mask & 0xFu) != 0xFu)
@@ -3690,7 +3692,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         de.tiles = static_cast<uint16_t>(pass_idx);
         de.barriers_before = rec;
         de.fs_stats = cur_pass_state.prof_draw_fs;
-        de.mrt = cur_pass_state.prof_draw_blend ? 1u : 0u;
+        de.mrt = (cur_pass_state.prof_draw_blend ? 1u : 0u) | (cur_pass_state.prof_draw_fetch ? 4u : 0u);
         const uint32_t tex = cur_pass_state.prof_draw_tex;
         const bool has_tex = tex != ~0u && cur_pass_state.last_bl_valid[(tex >> 16) & 7u];
         NmEmitStatus ds = writer.ensure_budget(48u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);

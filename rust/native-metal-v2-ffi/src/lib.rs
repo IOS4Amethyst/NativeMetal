@@ -380,7 +380,7 @@ const NM_PM4_PROF_DRAWS_BIT: u32 = 0x8000_0000;
 #[allow(dead_code)]
 const PROF_DRAW_WORD: usize = (16384 - 64 * 64) / 8;
 
-/// One timed draw of a pass for the boot log: `place:pixels`, `+` when it blends, then the texture it reads (width x height, T tiled,
+/// One timed draw of a pass for the boot log: `place:pixels`, `+` when it blends, `^` when it reads the picture it draws into, then the texture it reads (width x height, T tiled,
 /// U compressed, N linear, hardware format), fragment registers/length and microseconds. `record`: its eight u64 of the profile buffer.
 #[allow(dead_code)]
 fn prof_draw_text(p: &NmPm4PassProfileEntry, record: &[u64], us: f64) -> String {
@@ -395,8 +395,8 @@ fn prof_draw_text(p: &NmPm4PassProfileEntry, record: &[u64], us: f64) -> String 
         String::new()
     };
     format!(
-        "{}:{}{}{} f{}/{} {:.0}",
-        p.draws, pixels, if p.mrt & 1 != 0 { "+" } else { "" }, texture, p.fs_stats & 0x3f, (p.fs_stats >> 17) & 0xff, us
+        "{}:{}{}{}{} f{}/{} {:.0}",
+        p.draws, pixels, if p.mrt & 1 != 0 { "+" } else { "" }, if p.mrt & 4 != 0 { "^" } else { "" }, texture, p.fs_stats & 0x3f, (p.fs_stats >> 17) & 0xff, us
     )
 }
 
