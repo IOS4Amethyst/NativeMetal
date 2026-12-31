@@ -270,5 +270,13 @@ static inline bool tilesPay(const Painted &p, const Areas &a) {
     const uint64_t stored = (uint64_t)a.touched.area(), kept = (uint64_t)intersect(a.touched, a.filled).area();
     return p.opaque * 4 + p.blended * 9 >= (stored * 2 - kept + 100000) * 6;
 }
+// The same for a compressed target (UBWC). Measured on amethyst with the compressed screen (sensors-s11 to s15, about 700 timed passes),
+// in ns per pixel: directly 0.13 for a plain opaque or blended layer; a textured one takes 0.4 to 0.6 either way, because reading the
+// texture is what it waits for. A tiled pass over the whole screen took 0.6 to 2.2 ms before anything was won. So tiles are worth it only
+// where several blended layers lie on top of each other: 0.08 per blended pixel against 0.22 for each of loading and storing.
+static inline bool tilesPayPacked(const Painted &p, const Areas &a) {
+    const uint64_t stored = (uint64_t)a.touched.area(), kept = (uint64_t)intersect(a.touched, a.filled).area();
+    return p.opaque * 3 + p.blended * 8 >= (stored * 2 - kept + 100000) * 22;
+}
 
 }  // namespace nm_v2_cover

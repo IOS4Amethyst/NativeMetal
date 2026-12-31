@@ -1586,6 +1586,7 @@ static void nm_v2_kernel_note_refusal(const char *msg, bool beforeReturning = fa
 #if TARGET_OS_IPHONE
 // Rows of the GPU pass timing (pass_rows in the Rust part explains them): WebKit's GPU process and the compositor in test images. The
 // rows are used again and again; the boot log keeps every change.
+static bool nm_v2_packed_tile_rule(void);
 extern "C" void nm_v2_profile_row(uint32_t index, const char *text) {
     const mach_port_t service = gNmV2RefusalService.load(std::memory_order_acquire);
     if (service == MACH_PORT_NULL || !text || index >= 8u) return;
@@ -1593,7 +1594,8 @@ extern "C" void nm_v2_profile_row(uint32_t index, const char *text) {
     const bool compositor = prog && !strcmp(prog, "backboardd");
     if (index >= 4u && !compositor) return;
     char line[96];
-    snprintf(line, sizeof(line), "%s%u %s", compositor ? "gpu-bb" : "gpu-web", index, text);
+    const char *rule = compositor && index == 0u ? (nm_v2_packed_tile_rule() ? " r1" : " r0") : "";
+    snprintf(line, sizeof(line), "%s%u %s%s", compositor ? "gpu-bb" : "gpu-web", index, text, rule);
     nm_v2_send_row(service, (index >= 4u ? 40u : compositor ? 20u : 16u) + index, line, false);
 }
 #endif
@@ -12068,6 +12070,17 @@ static inline bool nm_v2_tiles_by_area(void) {
         return tiles && !strcmp(tiles, "1") && area && !strcmp(area, "1") && nm_v2_cover_on();
     }();
     return sOn;
+}
+
+// Test images compare the two rules in one boot: a quarter of the time (16 of 64 s) compressed targets follow the rule for plain ones.
+// nm-tiles=old keeps to that rule. The timing rows say which one was on (r1 new, r0 old).
+static bool nm_v2_packed_tile_rule(void) {
+    static const bool sOld = nm_v2_bootarg_set("nm-tiles=old");
+    if (sOld) return false;
+#if TARGET_OS_IPHONE
+    if (nm_v2_trace_steps()) return ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 16000000000ull) & 3ull) != 3ull;
+#endif
+    return true;
 }
 
 struct NMV2RenderSlotTable {
@@ -37273,7 +37286,8 @@ static bool nm_v2_vertex_slot_bytes(const NMV2RenderSlotTable *slots, uint32_t s
             areasKnown = (dropped == found || found == 0u) &&
                 nm_v2_cover::areas(_coverDraws.data(), (uint32_t)_coverDraws.size(), places, found, &areas) &&
                 nm_v2_cover::packed(areas.touched) != 0u;
-            tiles = areasKnown ? nm_v2_cover::tilesPay(painted, areas) : nm_v2_cover::tilesPay(painted, _renderWidth, _renderHeight);
+            const bool packed = areasKnown && _colorAttachments[0] && _colorAttachments[0]->_layout == NM_LAYOUT_UBWC_4 && nm_v2_packed_tile_rule();
+            tiles = packed ? nm_v2_cover::tilesPayPacked(painted, areas) : areasKnown ? nm_v2_cover::tilesPay(painted, areas) : nm_v2_cover::tilesPay(painted, _renderWidth, _renderHeight);
             if (areasKnown && tiles) {
                 (void)nm_v2_batch_set_pass_areas(_cmdBuf->_batch, nm_v2_cover::packed(areas.touched), nm_v2_cover::packed(areas.filled));
             }

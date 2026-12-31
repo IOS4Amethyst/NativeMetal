@@ -119,6 +119,15 @@ int main() {
         CHECK(paintedPixels(d + 3, 1, nullptr, 0).blended == 10ull * W);
         CHECK(paintedPixels(d, 0, nullptr, 0).blended == 0);
     }
+    {   // Compressed target: the video screen is drawn directly, a stack of blended layers with tiles.
+        const Areas screen = {{0, 160, 1220, 2400}, {0, 160, 1220, 2400}};   // the log's video pass
+        const uint64_t all = 1220ull * 2712;
+        CHECK(tilesPay({1220ull * 2240, 1000000}, screen) && !tilesPayPacked({1220ull * 2240, 1000000}, screen));
+        CHECK(!tilesPayPacked({all, all}, screen));
+        CHECK(!tilesPayPacked({0, 3 * all}, {{0, 0, 1220, 2712}, {0, 0, 0, 0}}));
+        CHECK(tilesPayPacked({all, 6 * all}, screen));
+        CHECK(!tilesPayPacked({0, 0}, {{0, 0, 0, 0}, {0, 0, 0, 0}}));
+    }
     std::mt19937 rng(20261228);
     auto up = [&](int n) { return (int)(rng() % (unsigned)n); };
     uint64_t dropped = 0, total = 0, known = 0, filled = 0;
