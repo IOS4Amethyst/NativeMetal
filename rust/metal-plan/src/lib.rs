@@ -1543,6 +1543,29 @@ mod tests {
             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
         ));
 
+        // A quarter turn swaps the destination's size: a 768x1024 surface into the 1024x768 compressed picture and back.
+        let mut upright = mk_res(
+            504,
+            ADRENO740_VA_START + 0x20c0_0000,
+            3072 * 1024,
+            3072,
+            ImageLayout::Linear,
+            visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::SCANOUT_COMPATIBLE,
+        );
+        upright.width = 768;
+        upright.height = 1024;
+        let upright = reg.register_resource(upright, None, None).unwrap();
+        for rot in [1u8, 3] {
+            let mut p_rot = CommandPlan::new(506, BackendKind::XnuAdreno, 0, flags_all);
+            p_rot.blit_copy_texture_rotated(upright, ubwc_ok, 768, 1024, rot);
+            p_rot.blit_copy_texture_rotated(ubwc_ok, upright, 1024, 768, 4 - rot);
+            p_rot.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        }
+        // The same sizes without the turn do not fill the destination.
+        let mut p_unturned = CommandPlan::new(507, BackendKind::XnuAdreno, 0, flags_all);
+        p_unturned.blit_copy_texture(upright, ubwc_ok, 768, 1024);
+        assert!(p_unturned.freeze_to_batch(&reg, &mut cache, 1).is_err());
+
         // Negative 4: Direct PresentScanout on UBWC rejected (must decompress to linear first)
         let mut p_scan = CommandPlan::new(505, BackendKind::XnuAdreno, 0, flags_all);
         p_scan.present_scanout(ubwc_ok);

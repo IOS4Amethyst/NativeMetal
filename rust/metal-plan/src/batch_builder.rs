@@ -8105,12 +8105,15 @@ impl CommandPlan {
                     let dst_desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&src_desc, 1)?;
                     validate_ubwc_usage(&dst_desc, 1)?;
+                    // `width` x `height` is the source's; a quarter turn swaps them in the destination.
+                    let (dst_width, dst_height) =
+                        if rot_mode & 1 != 0 { (height, width) } else { (width, height) };
                     // Contract 7: A2D UBWC layout transitions derive flag-plane geometry from
                     // full surface dims; reject partial sub-rect copies on UBWC surfaces honestly.
                     if (src_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
                         && (width != src_desc.width || height != src_desc.height))
                         || (dst_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                            && (width != dst_desc.width || height != dst_desc.height))
+                            && (dst_width != dst_desc.width || dst_height != dst_desc.height))
                     {
                         note_reject_detail(format!(
                             "BlitCopyTexture ubwc subrect copy={}x{} src=(lay={} {}x{} fmt={}) dst=(lay={} {}x{} fmt={})",
@@ -8134,7 +8137,7 @@ impl CommandPlan {
                         ensure_ubwc_flag_init(
                             dst,
                             false,
-                            width == dst_desc.width && height == dst_desc.height,
+                            dst_width == dst_desc.width && dst_height == dst_desc.height,
                             hazards,
                             &mut commands,
                             &mut resources,
