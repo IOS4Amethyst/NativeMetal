@@ -41292,13 +41292,28 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 (uint32_t)bpr, &physView);
             if (pvRc == NM_V2_OK && physView.token_id != 0 &&
                 physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL) {
+                // The picture is an ordinary private one, compressed like every layer: drawing into a plain one costs about three times as much.
+                MTLTextureDescriptor *own = [[MTLTextureDescriptor alloc] init];
+                own.textureType = MTLTextureType2D;
+                own.pixelFormat = desc.pixelFormat;
+                own.width = desc.width;
+                own.height = desc.height;
+                own.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                own.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> ownTex = [(id<MTLDevice>)self newTextureWithDescriptor:own];
+                NMV2Texture *packed = [ownTex isKindOfClass:[NMV2Texture class]] ? (NMV2Texture *)ownTex : nil;
+                if (packed && (packed->_layout != NM_LAYOUT_UBWC_4 || packed->_nmPixelFormat != fmt || packed->_heap || packed->_smallSlab)) packed = nil;
                 const uint64_t logicalBpr = (((uint64_t)desc.width * 4ULL) + 63ULL) & ~63ULL;
                 const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
                 const uint64_t logicalBytes = logicalBpr * alignedLogH;
                 const uint64_t allocBytes = (logicalBytes + pageMask) & ~pageMask;
                 NmV2ResourceInfo logicalRes{};
                 uint64_t poolEpoch = 0ULL;
-                BOOL fromPool = [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                if (packed) {
+                    logicalRes = packed->_res;
+                    poolEpoch = packed->_ownedPoolEpoch;
+                }
+                BOOL fromPool = packed || [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
                                             allocBytes:allocBytes
                                                 layout:NM_LAYOUT_LINEAR
                                            pixelFormat:fmt
@@ -41322,18 +41337,21 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     static std::atomic<uint32_t> sRotLogs{0u};
                     if (sRotLogs.fetch_add(1u, std::memory_order_relaxed) < 2u) {
                         char row[160];
-                        snprintf(row, sizeof(row), "turned screen buffer %lux%lu on %zux%zu, mode %u",
-                                 (unsigned long)desc.width, (unsigned long)desc.height, planeWidth, planeHeight, (unsigned)rotMode);
+                        snprintf(row, sizeof(row), "turned screen buffer %lux%lu on %zux%zu, mode %u, %s",
+                                 (unsigned long)desc.width, (unsigned long)desc.height, planeWidth, planeHeight, (unsigned)rotMode,
+                                 packed ? "compressed" : "plain");
                         nm_v2_kernel_note_refusal(row);
                     }
                     st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
-                    NMV2Texture *tex = [[NMV2Texture alloc] init];
+                    NMV2Texture *tex = packed ?: [[NMV2Texture alloc] init];
                     tex->_device = (id<MTLDevice>)self;
                     tex->_backendBox = st->_backendBox;
                     tex->_res = logicalRes;
-                    tex->_ownedPoolEpoch = poolEpoch;
-                    tex->_ownedPoolAllocBytes = (logicalRes.size_bytes >= allocBytes)
-                        ? logicalRes.size_bytes : allocBytes;
+                    if (!packed) {
+                        tex->_ownedPoolEpoch = poolEpoch;
+                        tex->_ownedPoolAllocBytes = (logicalRes.size_bytes >= allocBytes)
+                            ? logicalRes.size_bytes : allocBytes;
+                    }
                     tex->_iosurfaceRoot = root;
                     tex->_gpuRotPhysView = physView;
                     tex->_gpuRotPhysRange = p0PhysRange;
@@ -41345,11 +41363,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     CFRetain(iosurface);
                     tex->_iosurface = iosurface;
                     tex->_iosurfacePlane = plane;
-                    tex->_bytesPerRow = (NSUInteger)logicalBpr;
-                    tex->_bytesPerImage = (NSUInteger)logicalBytes;
+                    if (!packed) {
+                        tex->_bytesPerRow = (NSUInteger)logicalBpr;
+                        tex->_bytesPerImage = (NSUInteger)logicalBytes;
+                        tex->_layout = NM_LAYOUT_LINEAR;
+                    }
                     tex->_bufferOffset = 0;
                     tex->_nmPixelFormat = fmt;
-                    tex->_layout = NM_LAYOUT_LINEAR;
                     tex->_gpuReadOnly = NO;
                     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
                     return tex;
