@@ -17185,7 +17185,17 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    if (sEnv >= 0) return sEnv != 0 ? YES : NO;
+    if (chipId == NM_ADRENO750_CHIP_ID) return YES;
+    // ANGLE's textures are all Shared with mipmaps, so they stayed linear: the 1024x1024 aquarium took 10 ms of GPU time with 113 draws,
+    // whether or not its target was compressed. Only WebKit's GPU process for now: replaceRegion: waits for a GPU copy per level, which
+    // apps that change their pictures often would notice. nm-tilemips=0 turns it off.
+    if (chipId != NM_ADRENO810_CHIP_ID || !nm_v2_is_webkit_gpu()) return NO;
+    static const bool sOff = nm_v2_bootarg_set("nm-tilemips=0");
+    if (sOff) return NO;
+    static std::atomic<bool> sTold{false};
+    if (!sTold.exchange(true, std::memory_order_relaxed)) nm_v2_kernel_note_refusal("mipmapped textures tiled");
+    return YES;
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
