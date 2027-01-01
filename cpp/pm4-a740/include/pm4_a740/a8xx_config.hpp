@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 
 #include "pm4_a740/pm4_chip.hpp"
 
@@ -104,6 +105,25 @@ inline bool a810_fetch_tiles_enabled() {
         return e && e[0] == '1' && a810_gmem_enabled();
     }();
     return on;
+}
+
+// How a draw in tile memory waits for the picture it reads back. Mesa on the A810 (tu6_emit_flushes: has_subpass_fence,
+// subpass_fence_cleans_resolve) uses LABEL, SUBPASS_SLICE_FENCE, LABEL: the fragment shaders wait for the render backend and only the
+// tile memory part of the texture cache is dropped. The long way stops the whole GPU twice and drops all of the cache, per draw and tile.
+// NM_A810_LIGHT_FENCE: 1 always, 2 (test images) in 48 of 64 s, so that the timing rows show both ways in one boot.
+inline bool a810_light_fence() {
+    static const int mode = [] {
+        const char *e = std::getenv("NM_A810_LIGHT_FENCE");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (mode != 2) return mode == 1;
+    struct timespec now;
+#ifdef CLOCK_UPTIME_RAW
+    if (clock_gettime(CLOCK_UPTIME_RAW, &now)) return false;
+#else
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return false;
+#endif
+    return ((now.tv_sec / 16) & 3) != 3;
 }
 
 // Mesa a8xx_base_raw_magic_regs, minus TPL1_PS_ROTATION_CNTL which

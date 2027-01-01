@@ -2196,6 +2196,24 @@ NmEmitStatus IbWriter::emit_a740_safe_uche_invalidate() {
     return NM_EMIT_OK;
 }
 
+#if NM_PM4_IS_GEN8
+// Mesa tu6_emit_flushes, CHIP >= A8XX. Like the SUBPASS_FENCE below it does not count as a whole wait or a whole cache invalidate.
+NmEmitStatus IbWriter::emit_a8xx_slice_fence() {
+    struct ScopedBarrierEmit {
+        bool &flag;
+        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+        ~ScopedBarrierEmit() { flag = false; }
+    } scoped_guard(in_barrier_emit_);
+    for (const enum vgt_event_type event : {DEBUG_LABEL, SUBPASS_SLICE_FENCE, DEBUG_LABEL}) {
+        const auto ev = CP_EVENT_WRITE7_0(.event = event, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM, );
+        const uint32_t word = static_cast<uint32_t>(ev.value);
+        const NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &word, 1);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
+}
+#endif
+
 NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
     // OPT-NM1: On-chip GMEM RB -> TPL1/UCHE framebuffer-fetch coherency barrier
     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): RB writes GMEM directly through CCU in GMEM
@@ -2214,6 +2232,9 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
         const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+#if NM_PM4_IS_GEN8
+    if (!has_dirty_uche() && nm::pm4::a8xx::a810_light_fence()) return emit_a8xx_slice_fence();
+#endif
     if (is_a750() && !has_dirty_uche() && !sSplitAllBarriersFb) {
         if (!sNoSubpassFence) {
             // Upstream Mesa Turnip (b3068ad7f0, a7xx_gen3 has_subpass_fence=true,

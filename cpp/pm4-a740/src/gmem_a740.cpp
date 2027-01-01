@@ -3235,6 +3235,12 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
             return e && e[0] != '\0' && e[0] != '0';
         }();
+#if NM_PM4_IS_GEN8
+        if (!writer.has_dirty_uche() && nm::pm4::a8xx::a810_light_fence()) {
+            st = writer.emit_a8xx_slice_fence();
+            if (st != NM_EMIT_OK) return st;
+        } else
+#endif
         if (writer.is_a750() && !writer.has_dirty_uche() && !sNoSubpassFenceTile) {
             // Adreno 750 (subpass_fence_cleans_resolve=true): SUBPASS_FENCE implicitly cleans
             // resolve/blit writes and invalidates only the GMEM UCHE aperture with slice-local wait.
